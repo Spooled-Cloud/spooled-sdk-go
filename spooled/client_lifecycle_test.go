@@ -235,6 +235,7 @@ func (s *grpcServer) Enqueue(ctx context.Context, req *pb.EnqueueRequest) (*pb.E
 	s.keys <- md.Get("x-api-key")
 	if s.hang {
 		<-ctx.Done()
+		return nil, ctx.Err() // the server knows the deadline too, and must not answer first
 	}
 	select {
 	case s.tags <- req.Tags:
