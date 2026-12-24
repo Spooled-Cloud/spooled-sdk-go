@@ -46,13 +46,13 @@ type CircuitBreaker struct {
 
 // NewCircuitBreaker creates a new circuit breaker.
 func NewCircuitBreaker(cfg CircuitBreakerConfig) *CircuitBreaker {
-	if cfg.FailureThreshold == 0 {
+	if cfg.FailureThreshold <= 0 {
 		cfg.FailureThreshold = 5
 	}
-	if cfg.SuccessThreshold == 0 {
+	if cfg.SuccessThreshold <= 0 {
 		cfg.SuccessThreshold = 3
 	}
-	if cfg.Timeout == 0 {
+	if cfg.Timeout <= 0 {
 		cfg.Timeout = 30 * time.Second
 	}
 
@@ -134,6 +134,17 @@ func (cb *CircuitBreaker) RecordFailure() {
 		}
 		// Any failure in half-open state reopens the circuit
 		cb.transitionTo(CircuitOpen)
+	}
+}
+
+// Release ends a request that says nothing about the server's health, for example
+// because the caller canceled it. Its place among the half-open probes is free
+// again; nothing is counted.
+func (cb *CircuitBreaker) Release() {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.state == CircuitHalfOpen && cb.halfOpenInFlight > 0 {
+		cb.halfOpenInFlight--
 	}
 }
 

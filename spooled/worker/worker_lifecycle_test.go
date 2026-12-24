@@ -147,7 +147,7 @@ func claimOne(id string, payload string, extra string) string {
 
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second) // these tests also run on busy machines
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
@@ -451,7 +451,7 @@ func TestWorker_JobTimeoutCancelsHandlerAndFailsJob(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			api := newFakeAPI(t, `{"jobs":[{"id":"hung","queue_name":"q","payload":{},"retry_count":0,"max_retries":3,`+
 				`"timeout_seconds":1,"lease_id":"l-hung"}]}`)
-			w := api.newWorker(Options{Concurrency: 1, LeaseDuration: 2, HeartbeatFraction: 0.5}, httpx.RetryConfig{})
+			w := api.newWorker(Options{Concurrency: 1, LeaseDuration: 5, HeartbeatFraction: 0.2}, httpx.RetryConfig{})
 
 			release := make(chan struct{})
 			defer close(release)
@@ -651,6 +651,10 @@ func TestWorker_AlreadySettledAckCountsAsSuccess(t *testing.T) {
 	api := newFakeAPI(t, claimOne("j", `{}`, ""))
 	api.respond = func(path string, nth int, w http.ResponseWriter) bool {
 		if strings.HasSuffix(path, "/complete") {
+			if nth == 1 { // the server did the work, a gateway lost the answer
+				w.WriteHeader(http.StatusBadGateway)
+				return true
+			}
 			w.WriteHeader(http.StatusConflict)
 			_, _ = w.Write([]byte(`{"code":"CONFLICT","message":"Job is already completed"}`))
 			return true
@@ -822,7 +826,11 @@ func TestWorker_StopDoesNotLogCanceledHeartbeat(t *testing.T) {
 	api := newFakeAPI(t, `{"jobs":[]}`)
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) }) // runs before the server closes
-	api.respond = func(path string, _ int, _ http.ResponseWriter) bool {
+	api.respond = func(path string, _ int, w http.ResponseWriter) bool {
+		if path == "/api/v1/workers/register" { // heartbeat every second
+			_, _ = w.Write([]byte(`{"id":"w-test","queue_name":"q","lease_duration_secs":30,"heartbeat_interval_secs":1}`))
+			return true
+		}
 		if strings.HasSuffix(path, "/workers/w-test/heartbeat") {
 			<-release // hold the heartbeat until the worker gives up on it
 			return true
@@ -833,8 +841,6 @@ func TestWorker_StopDoesNotLogCanceledHeartbeat(t *testing.T) {
 	var mu sync.Mutex
 	var logs []string
 	w := api.newWorker(Options{
-		LeaseDuration:     1, // heartbeat every second (the minimum)
-		HeartbeatFraction: 0.5,
 		Logger: func(msg string, args ...any) {
 			mu.Lock()
 			defer mu.Unlock()

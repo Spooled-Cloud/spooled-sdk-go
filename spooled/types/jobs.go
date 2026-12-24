@@ -284,7 +284,7 @@ type ListDLQParams struct {
 // RetryDLQRequest is the request to retry DLQ jobs.
 type RetryDLQRequest struct {
 	QueueName *string  `json:"queue_name,omitempty"`
-	JobIDs    []string `json:"job_ids,omitempty"`
+	JobIDs    []string `json:"job_ids,omitzero"`
 	// Limit caps how many jobs one call retries. The API default and max are
 	// 100; without this field every call uses that default.
 	Limit *int `json:"limit,omitempty"`

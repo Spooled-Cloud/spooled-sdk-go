@@ -36,6 +36,29 @@ func (r *BillingResource) GetStatus(ctx context.Context) (*BillingStatus, error)
 	return &result, nil
 }
 
+// CreateCheckoutRequest is the request to buy a plan.
+type CreateCheckoutRequest struct {
+	// Plan is the plan to buy: PlanTierStarter or PlanTierPro.
+	Plan PlanTier `json:"plan"`
+}
+
+// CreateCheckoutResponse is the response from creating a checkout session.
+type CreateCheckoutResponse struct {
+	// URL is the page of the payment provider to send the user to.
+	URL       string `json:"url"`
+	SessionID string `json:"session_id"`
+}
+
+// CreateCheckoutSession creates a Stripe checkout session for a paid plan. Nothing
+// is bought before the user completes it.
+func (r *BillingResource) CreateCheckoutSession(ctx context.Context, req *CreateCheckoutRequest) (*CreateCheckoutResponse, error) {
+	var result CreateCheckoutResponse
+	if err := r.base.Post(ctx, "/api/v1/billing/checkout", req, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 // CreatePortalRequest is the request to create a billing portal session.
 type CreatePortalRequest struct {
 	ReturnURL string `json:"return_url"`

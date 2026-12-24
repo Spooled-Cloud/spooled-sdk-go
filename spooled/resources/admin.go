@@ -2,7 +2,9 @@ package resources
 
 import (
 	"context"
-	"fmt"
+	"encoding/json"
+	"errors"
+	"net/http"
 	"net/url"
 	"time"
 
@@ -131,12 +133,7 @@ func (r *AdminResource) ListOrganizations(ctx context.Context, params *ListOrgan
 	}
 
 	var result AdminOrganizationList
-	// Use AdminGet but we need to add query params
-	path := "/api/v1/admin/organizations"
-	if len(query) > 0 {
-		path += "?" + query.Encode()
-	}
-	if err := r.base.AdminGet(ctx, path, &result); err != nil {
+	if err := r.base.adminGetWithQuery(ctx, "/api/v1/admin/organizations", query, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -144,10 +141,14 @@ func (r *AdminResource) ListOrganizations(ctx context.Context, params *ListOrgan
 
 // CreateOrganizationRequest is the admin request to create an organization.
 type AdminCreateOrganizationRequest struct {
-	Name         string         `json:"name"`
-	Slug         string         `json:"slug"`
-	PlanTier     *PlanTier      `json:"plan_tier,omitempty"`
-	BillingEmail *string        `json:"billing_email,omitempty"`
+	Name         string    `json:"name"`
+	Slug         string    `json:"slug"`
+	PlanTier     *PlanTier `json:"plan_tier,omitempty"`
+	BillingEmail *string   `json:"billing_email,omitempty"`
+	// CustomLimits is sent, but the API does not read it on creation: the new
+	// organization has the limits of its plan. Set limits with UpdateOrganization.
+	//
+	// Deprecated: has no effect. Use UpdateOrganization.
 	CustomLimits map[string]any `json:"custom_limits,omitempty"`
 }
 
@@ -163,7 +164,11 @@ func (r *AdminResource) CreateOrganization(ctx context.Context, req *AdminCreate
 // GetOrganization retrieves a specific organization (admin only).
 func (r *AdminResource) GetOrganization(ctx context.Context, id string) (*Organization, error) {
 	var result Organization
-	if err := r.base.AdminGet(ctx, fmt.Sprintf("/api/v1/admin/organizations/%s", id), &result); err != nil {
+	path, err := idPath("/api/v1/admin/organizations/%s", "organization id", id)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.AdminGet(ctx, path, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -171,17 +176,55 @@ func (r *AdminResource) GetOrganization(ctx context.Context, id string) (*Organi
 
 // UpdateOrganizationRequest is the admin request to update an organization.
 type AdminUpdateOrganizationRequest struct {
-	Name         *string        `json:"name,omitempty"`
-	PlanTier     *PlanTier      `json:"plan_tier,omitempty"`
-	BillingEmail *string        `json:"billing_email,omitempty"`
-	CustomLimits map[string]any `json:"custom_limits,omitempty"`
-	IsActive     *bool          `json:"is_active,omitempty"`
+	// Name cannot be changed by the admin API. UpdateOrganization saves the other
+	// changes; the organization it returns has the old name.
+	//
+	// Deprecated: has no effect. The organization itself changes its name with
+	// Organizations().Update.
+	Name         *string   `json:"-"`
+	PlanTier     *PlanTier `json:"plan_tier,omitempty"`
+	BillingEmail *string   `json:"billing_email,omitempty"`
+	// CustomLimits replaces the limits that differ from the plan. An empty map is
+	// not sent; set ClearCustomLimits to go back to the limits of the plan.
+	CustomLimits      map[string]any `json:"custom_limits,omitempty"`
+	ClearCustomLimits bool           `json:"-"`
+	// IsActive: the API cannot suspend an organization. UpdateOrganization refuses
+	// false with an UnsupportedError, because the tenant would go on working.
+	//
+	// Deprecated: has no effect.
+	IsActive *bool `json:"-"`
+}
+
+// MarshalJSON encodes the request, turning ClearCustomLimits into the explicit
+// null that resets the limits.
+func (r AdminUpdateOrganizationRequest) MarshalJSON() ([]byte, error) {
+	type payload AdminUpdateOrganizationRequest
+	if !r.ClearCustomLimits {
+		return json.Marshal(payload(r))
+	}
+	if len(r.CustomLimits) > 0 {
+		return nil, errors.New("spooled: AdminUpdateOrganizationRequest sets both CustomLimits and ClearCustomLimits; set exactly one")
+	}
+	return json.Marshal(struct {
+		payload
+		CustomLimits *struct{} `json:"custom_limits"`
+	}{payload: payload(r)})
 }
 
 // UpdateOrganization updates an organization (admin only).
 func (r *AdminResource) UpdateOrganization(ctx context.Context, id string, req *AdminUpdateOrganizationRequest) (*Organization, error) {
 	var result Organization
-	if err := r.base.AdminPatch(ctx, fmt.Sprintf("/api/v1/admin/organizations/%s", id), req, &result); err != nil {
+	path, err := idPath("/api/v1/admin/organizations/%s", "organization id", id)
+	if err != nil {
+		return nil, err
+	}
+	if req != nil && req.IsActive != nil && !*req.IsActive {
+		return nil, &UnsupportedError{
+			Operation: "Admin.UpdateOrganization with IsActive false",
+			Reason:    "the API cannot suspend an organization, nothing was changed; revoke its API keys or delete it",
+		}
+	}
+	if err := r.base.AdminPatch(ctx, path, req, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -189,19 +232,30 @@ func (r *AdminResource) UpdateOrganization(ctx context.Context, id string, req *
 
 // DeleteOrganization deletes an organization (admin only).
 func (r *AdminResource) DeleteOrganization(ctx context.Context, id string, hard bool) error {
-	path := fmt.Sprintf("/api/v1/admin/organizations/%s", id)
-	if hard {
-		path += "?hard_delete=true"
+	path, err := idPath("/api/v1/admin/organizations/%s", "organization id", id)
+	if err != nil {
+		return err
 	}
-	return r.base.AdminDelete(ctx, path)
+	req := &httpx.Request{Method: http.MethodDelete, Path: path, UseAdminKey: true}
+	if hard {
+		req.Query = map[string]string{"hard_delete": "true"}
+	}
+	_, err = r.base.transport.Do(ctx, req)
+	return err
 }
 
 // ResetUsage resets usage counters for an organization.
 func (r *AdminResource) ResetUsage(ctx context.Context, orgID string) error {
-	return r.base.AdminPost(ctx, fmt.Sprintf("/api/v1/admin/organizations/%s/reset-usage", orgID), nil, nil)
+	path, err := idPath("/api/v1/admin/organizations/%s/reset-usage", "organization id", orgID)
+	if err != nil {
+		return err
+	}
+	return r.base.AdminPost(ctx, path, nil, nil)
 }
 
 // CreateAPIKeyRequest is the admin request to create an API key for an org.
+//
+// Older servers ignore RateLimit and ExpiresAt; see CreateAPIKey.
 type AdminCreateAPIKeyRequest struct {
 	Name      string     `json:"name"`
 	Queues    []string   `json:"queues,omitempty"`
@@ -210,9 +264,18 @@ type AdminCreateAPIKeyRequest struct {
 }
 
 // CreateAPIKey creates an API key for an organization (admin only).
+//
+// Older servers ignore ExpiresAt and RateLimit and make a permanent key without a
+// limit of its own. That is no error, because the key exists and is shown only
+// this once. Compare the answer with what you asked for: a field that is nil there
+// was not applied. The organization can revoke the key with APIKeys().Delete.
 func (r *AdminResource) CreateAPIKey(ctx context.Context, orgID string, req *AdminCreateAPIKeyRequest) (*CreateAPIKeyResponse, error) {
 	var result CreateAPIKeyResponse
-	if err := r.base.AdminPost(ctx, fmt.Sprintf("/api/v1/admin/organizations/%s/api-keys", orgID), req, &result); err != nil {
+	path, err := idPath("/api/v1/admin/organizations/%s/api-keys", "organization id", orgID)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.AdminPost(ctx, path, req, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil

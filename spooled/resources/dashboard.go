@@ -39,6 +39,7 @@ type SystemInfo struct {
 type JobSummaryStats struct {
 	Total               int      `json:"total"`
 	Pending             int      `json:"pending"`
+	Scheduled           int      `json:"scheduled"`
 	Processing          int      `json:"processing"`
 	Completed24h        int      `json:"completed_24h"`
 	Failed24h           int      `json:"failed_24h"`

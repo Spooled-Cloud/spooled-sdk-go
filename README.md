@@ -10,7 +10,7 @@ Official Go SDK for [Spooled Cloud](https://spooled.cloud) — a modern, scalabl
 ## Features
 
 - **Idiomatic Go API** with functional options pattern
-- **Full API Coverage** — Access all Spooled API endpoints  
+- **Full API Coverage** — A method for every endpoint of the Spooled API
 - **Type Safety** — Strongly typed requests and responses
 - **Context Support** — Full `context.Context` propagation
 - **Automatic Retries** — Exponential backoff with jitter
@@ -56,6 +56,7 @@ func main() {
     client, err := spooled.NewClient(
         spooled.WithAPIKey("sp_live_your_api_key"),
         // For self-hosted: spooled.WithBaseURL("https://your-server.com"),
+        // and spooled.WithGRPCAddress("grpc.your-server.com:443") if you use gRPC
     )
     if err != nil {
         log.Fatal(err)
@@ -222,24 +223,33 @@ client, err := spooled.NewClient(
     // Timeouts (optional)
     spooled.WithTimeout(30 * time.Second),
     
-    // Retries (optional)
-    spooled.WithRetry(spooled.RetryConfig{
-        MaxRetries: 3,
-        BaseDelay:  100 * time.Millisecond,
-        MaxDelay:   5 * time.Second,
-    }),
-    
-    // Circuit breaker (optional)
-    spooled.WithCircuitBreaker(spooled.CircuitBreakerConfig{
-        Enabled:          true,
-        FailureThreshold: 5,
-        Timeout:          30 * time.Second,
-    }),
+    // Retries and circuit breaker (optional, see below)
+    spooled.WithRetry(retry),
+    spooled.WithCircuitBreaker(breaker),
     
     // Debug logging (optional)
     spooled.WithDebug(true),
 )
 ```
+
+`WithRetry` and `WithCircuitBreaker` replace the whole default. A field you leave
+out is zero, not the default: no retries, no jitter, breaker off. So change a copy
+of the default:
+
+```go
+retry := spooled.DefaultRetryConfig() // 3 retries, 1s to 30s, with jitter
+retry.MaxRetries = 5
+breaker := spooled.DefaultCircuitBreakerConfig() // opens after 5 failed calls, for 30s
+breaker.FailureThreshold = 10
+```
+
+`Retry-After` is honored: when the server asks for a longer wait than the backoff,
+the SDK waits that long, or returns the error at once if that is more than all
+retries together may wait (`MaxRetries` × `MaxDelay`). The breaker counts outages
+only: no connection, no answer in time, 5xx.
+
+Redirects are not followed. A server that answers with one gives an error with
+code `REDIRECT` that names the address to use as base URL.
 
 ### Environment Variables
 
@@ -367,9 +377,10 @@ w := worker.NewWorker(client.Jobs(), client.Workers(), worker.Options{
     QueueName:         "my-queue",
     // WorkerID: optional; leave it empty for a server-generated id (see below)
     Concurrency:       10,              // Max concurrent jobs
-    PollInterval:      time.Second,     // Polling frequency
-    LeaseDuration:     30,              // Lease duration in seconds
-    HeartbeatFraction: 0.5,             // Heartbeat at 50% of lease
+    PollInterval:      time.Second,     // Polling frequency (see below)
+    // DrainBacklog: true: do not wait for the next poll while jobs are waiting
+    LeaseDuration:     30,              // Lease duration in seconds (5-3600)
+    HeartbeatFraction: 0.5,             // Renew leases at 50% of their length
     ShutdownTimeout:   30 * time.Second,
 })
 
@@ -381,6 +392,7 @@ w.Process(func(ctx *worker.JobContext) (map[string]any, error) {
     // ctx.RawPayload - Job payload of any JSON type (array, string, number...)
     // ctx.RetryCount - Current retry attempt
     // ctx.MaxRetries - Maximum retries
+    // ctx.TimeoutSeconds - How long the handler may run
     // ctx.Log(level, message, meta) - Log messages
     // (ctx.Progress is deprecated: the API has no progress route, it returns
     // an error that matches spooled.ErrUnsupported)
@@ -423,8 +435,24 @@ How the worker behaves:
   worker deregisters. Only handlers still running when the timeout expires are
   canceled, and their jobs failed with `Worker shutdown timeout`. A handler that
   ignores its context keeps running (Go cannot kill a goroutine), but the worker
-  stops waiting for it. Do not call `Stop` from inside a handler or event
-  callback.
+  stops waiting for it. `Stop` may be called during `Start` and from an event
+  callback. Called from a handler, or from the callback of an event of a running
+  job, it waits for that very job until `ShutdownTimeout` is over: use
+  `go w.Stop()` there.
+- **`PollInterval` limits the speed.** At most `Concurrency` jobs are started per
+  interval, which can protect a service your handler calls. Set `DrainBacklog` for a
+  worker that should work off a backlog without pauses: it then claims the next jobs
+  as soon as a slot is free, as long as the queue fills its claims and at least half
+  of the API's rate limit is left.
+- **A lost lease ends the handler.** When the job was given to another worker, or
+  its lease ran out because the server could not be reached, the handler's context
+  is canceled and `EventJobLeaseLost` emitted. Whatever the handler returns then
+  is not sent. A server that is only slow costs no handler: a renewal that is on
+  its way gets up to 15 seconds, also when the lease ends meanwhile. In an outage a
+  handler can therefore run that long beside another execution of its job.
+- **One job, one end.** An execution ends with at most one of `EventJobCompleted`,
+  `EventJobFailed` and `EventJobLeaseLost`. When the server takes neither the
+  result nor a failure, there is only an `EventWorkerError`.
 - **Panics are job failures.** A panic in a handler is recovered and the job is
   failed with the panic text (`panic: ...`); the worker and its other jobs keep
   running.
@@ -433,7 +461,10 @@ How the worker behaves:
   lease stops being renewed.
 - **Acknowledgements are retried.** `complete`, `fail`, job heartbeats and worker
   heartbeats are retried on network errors, timeouts, `408`, `429` and `5xx`
-  with the client's retry settings, and they ignore an open circuit breaker.
+  with the client's retry settings, and they ignore an open circuit breaker. The
+  worker goes on sending a `complete` or `fail` through a longer outage, as long
+  as the lease lasts (at least 60 seconds). A result that cannot be stored (not
+  JSON, too large) fails the job with that reason.
 - **Failure text is always accepted.** An empty error becomes `Job failed` and
   anything longer than 2048 characters is truncated (the API rejects both).
 - **Numbers keep their precision.** Payload and result numbers are `float64`,
@@ -502,17 +533,16 @@ workflow, err := client.Workflows().Create(ctx, &resources.CreateWorkflowRequest
 wf, err := client.Workflows().Get(ctx, workflow.WorkflowID)
 fmt.Printf("Status: %s\n", wf.Status)
 
-// Workflow details carry job IDs but not the keys the jobs were defined with;
-// the create response maps them.
+// Servers before 0.1.129 return no job keys; the create response maps them.
 jobs, err := client.Workflows().Jobs().ListJobs(ctx, workflow.WorkflowID)
 workflow.ApplyKeys(jobs) // fills job.Key ("extract", "transform", "load")
 loadID, _ := workflow.JobID("load")
 fmt.Printf("load is job %s\n", loadID)
 ```
 
-`Workflows().Jobs().ListJobs`, `GetJob` and `GetJobsStatus` return an empty
-`Key`: the API stores no job key, it only returns the key-to-ID mapping in the
-create response (`JobIDs`). Keep that response (or `KeyByJobID()`) to translate.
+`Workflows().Jobs().ListJobs`, `GetJob` and `GetJobsStatus` return the `Key` each
+job was defined with. It is empty for workflows created on a server before
+0.1.129: keep the create response (or `KeyByJobID()`) to translate there.
 
 ### Schedules
 
@@ -562,12 +592,10 @@ client.Queues().Delete(ctx, "my-queue")
 Subscribe to real-time job events via WebSocket or SSE:
 
 ```go
-// WebSocket client
-ws := realtime.NewWebSocketClient(realtime.ConnectionOptions{
-    WSURL:  "wss://api.spooled.cloud/api/v1/ws",
-    Token:  "your-jwt-token",
-    APIKey: "sp_live_...",
-})
+// WebSocket client, with the address and the credentials of client.
+// (realtime.NewWebSocketClient takes its own ConnectionOptions.)
+ws := client.Realtime()
+defer ws.Disconnect()
 
 ws.OnJobEvent(realtime.EventJobCompleted, func(event *realtime.JobEvent) {
     fmt.Printf("Job completed: %s\n", event.JobID)
@@ -577,18 +605,16 @@ ws.OnStateChange(func(state realtime.ConnectionState) {
     fmt.Printf("Connection state: %s\n", state)
 })
 
-ws.Connect()
+// Subscribe works before and after Connect. Without any subscription every event
+// arrives; after the last Unsubscribe none does.
 ws.Subscribe(realtime.SubscriptionFilter{QueueName: "my-queue"})
+if err := ws.Connect(); err != nil {
+    log.Fatalf("not connected: %v", err) // or call Connect again after a while
+}
 
-// Clients reconnect with backoff by default (the server closes every stream
-// after 30 minutes). Set DisableAutoReconnect: true to turn that off. Events up
-// to 4 MiB are read; raise or lower it with ConnectionOptions.MaxMessageBytes.
-
-// SSE client (unidirectional)
-sse := realtime.NewSSEClient(realtime.ConnectionOptions{
-    BaseURL: "https://api.spooled.cloud",
-    APIKey:  "sp_live_...",
-})
+// SSE client (unidirectional: the filter is set when connecting)
+sse := client.RealtimeSSE()
+defer sse.Disconnect()
 
 sse.OnEvent(func(event *realtime.Event) {
     fmt.Printf("Event: %s\n", event.Type)
@@ -597,17 +623,39 @@ sse.OnEvent(func(event *realtime.Event) {
 sse.ConnectWithFilter(&realtime.SubscriptionFilter{
     QueueName: "my-queue",
 })
-// The API key is sent in the Authorization header, never in the URL.
 // A job.status_changed event carries OldStatus/NewStatus (and Status = NewStatus).
+// sse.ConnectToJob(jobID) follows one job until it has ended, and
+// sse.ConnectToQueue("my-queue") the job counts of one queue.
 ```
+
+- **A connected client reconnects until you call `Disconnect`.** The server ends
+  every SSE stream after 30 minutes and every WebSocket after 60.
+  `ConnectionOptions.DisableAutoReconnect` turns that off, a positive
+  `MaxReconnectAttempts` limits it.
+- **A `Connect` that fails returns the error and stops.** Call it again, or set
+  `ConnectionOptions.RetryFirstConnect`: then the client goes on trying in the
+  background until you call `Disconnect`.
+- **A client that cannot succeed any more says so.** When the API refuses the
+  credential (a revoked key, a deleted organization), the state becomes
+  `disconnected` and an event of type `realtime.EventError` carries the reason.
+- Events sent while the client is not connected are lost. Read the state you need
+  over REST after a reconnect (`OnStateChange`). A WebSocket receives events from
+  the first `realtime.EventPing` on, which the server sends a moment after the
+  connection is up.
+- Handlers run one at a time, in order, and may call any method of the client,
+  `Disconnect` included.
+- Events up to 4 MiB are read (`ConnectionOptions.MaxMessageBytes`).
+- SSE sends the API key in the `Authorization` header, never in the URL.
 
 ### gRPC (High Performance)
 
-Use gRPC for high-throughput scenarios. TLS is on for port 443 and off for any
-other port (so `localhost:50051` is plaintext); force it either way with
-`spooledgrpc.ClientOptions.UseTLS` or, through the high-level client,
-`spooled.WithGRPCTLS(true)` / `spooled.WithGRPCOptions(...)` (custom
-`tls.Config`, dial options). Payloads and results may hold any JSON-encodable
+Use gRPC for high-throughput scenarios. TLS is on for port 443 and when a
+`TLSConfig` is set, and off for any other port (so `localhost:50051` is
+plaintext). **For a remote server on another port turn TLS on,** or the API key is
+sent in clear text: `spooledgrpc.ClientOptions.UseTLS` or, through the high-level
+client, `spooled.WithGRPCTLS(true)` / `spooled.WithGRPCOptions(...)` (custom
+`tls.Config`, dial options). gRPC accepts API keys only, not access tokens. A unary
+call without a deadline ends after 30 seconds. Payloads and results may hold any JSON-encodable
 Go value; one that cannot be encoded returns an error instead of being dropped.
 These snippets import the SDK package as `spooledgrpc`, as `examples/grpc` does:
 `google.golang.org/grpc`, which a `ProcessJobs` program usually imports too (for
@@ -841,7 +889,9 @@ org, err := client.Organizations().Get(ctx, orgID)
 
 // Get usage information
 usage, err := client.Organizations().Usage(ctx, orgID)
-fmt.Printf("Jobs today: %d/%d\n", usage.Usage.JobsToday.Current, *usage.Limits.MaxJobsPerDay)
+if limit := usage.Limits.MaxJobsPerDay; limit != nil { // nil: no limit on this plan
+    fmt.Printf("Jobs today: %d/%d\n", usage.Usage.JobsToday.Current, *limit)
+}
 ```
 
 ### API Keys
@@ -904,7 +954,8 @@ if errors.Is(err, spooled.ErrUnsupported) {
 
 // Check error types
 if spooled.IsRetryable(err) {
-    // Safe to retry (5xx, 408, a rate-limit 429, network errors, timeouts)
+    // Safe to retry (5xx, 408, a rate-limit 429, network errors, timeouts, and a
+    // 403 or 404 of a proxy whose backend is away)
 }
 var netErr *spooled.NetworkError
 if errors.As(err, &netErr) {
@@ -912,7 +963,10 @@ if errors.As(err, &netErr) {
 }
 var timeoutErr *spooled.TimeoutError
 if errors.As(err, &timeoutErr) {
-    // Request timed out
+    // No answer within WithTimeout or before the deadline of ctx
+}
+if errors.Is(err, context.Canceled) {
+    // The caller canceled the call; not retryable
 }
 ```
 

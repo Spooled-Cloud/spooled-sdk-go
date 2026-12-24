@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
@@ -36,18 +37,28 @@ type ClientOptions struct {
 	Address string
 	// APIKey is the API key for authentication
 	APIKey string
-	// UseTLS forces TLS on or off. When nil, TLS is used for port 443 (and for an
-	// address with no port, which gRPC dials on 443) and plaintext is used for
-	// every other port, including localhost:50051. Set it to dial a TLS
-	// endpoint on another port, such as ":8443".
+	// UseTLS forces TLS on or off. When nil, TLS is used when TLSConfig is set and
+	// for port 443 (and for an address with no port, which gRPC dials on 443).
+	// Every other port, localhost:50051 included, and a unix socket get plaintext.
+	// For a TLS endpoint on another port, such as ":8443", set UseTLS or a
+	// TLSConfig: without them the API key is sent there in clear text.
 	UseTLS *bool
-	// TLSConfig is custom TLS configuration (optional)
+	// TLSConfig is custom TLS configuration (optional). Setting it turns TLS on,
+	// unless UseTLS says otherwise.
 	TLSConfig *tls.Config
 	// DialOptions are additional gRPC dial options
 	DialOptions []grpc.DialOption
-	// Timeout is the connection timeout
+	// Timeout is how long one attempt to connect may take (default: 30s). NewClient
+	// does not wait for the connection: a server that cannot be reached is an error
+	// of the first call.
 	Timeout time.Duration
+	// CallTimeout ends a unary call whose context has no deadline of its own
+	// (default: 30s; negative: no limit). Streams are not limited.
+	CallTimeout time.Duration
 }
+
+// DefaultCallTimeout is the default ClientOptions.CallTimeout.
+const DefaultCallTimeout = 30 * time.Second
 
 // DefaultAddress is the default gRPC server address.
 const DefaultAddress = "grpc.spooled.cloud:443"
@@ -61,13 +72,22 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		opts.Timeout = 30 * time.Second
 	}
 
-	// Determine TLS setting
-	useTLS := defaultUseTLS(opts.Address)
+	if opts.CallTimeout == 0 {
+		opts.CallTimeout = DefaultCallTimeout
+	}
+
+	// Determine TLS setting. A caller who gives a TLS configuration wants TLS: it
+	// used to be ignored on every port but 443, and the key went out in clear text.
+	useTLS := opts.TLSConfig != nil || defaultUseTLS(opts.Address)
 	if opts.UseTLS != nil {
 		useTLS = *opts.UseTLS
 	}
 
-	dialOpts := []grpc.DialOption{}
+	params := grpc.ConnectParams{Backoff: backoff.DefaultConfig, MinConnectTimeout: opts.Timeout}
+	dialOpts := []grpc.DialOption{grpc.WithConnectParams(params)}
+	if opts.CallTimeout > 0 {
+		dialOpts = append(dialOpts, grpc.WithChainUnaryInterceptor(limitCall(opts.CallTimeout)))
+	}
 
 	// Add TLS credentials
 	if useTLS {
@@ -85,13 +105,9 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	// Add custom dial options
 	dialOpts = append(dialOpts, opts.DialOptions...)
 
-	// Create connection with timeout
-	ctx, cancel := context.WithTimeout(context.Background(), opts.Timeout)
-	defer cancel()
-
-	conn, err := grpc.DialContext(ctx, opts.Address, dialOpts...)
+	conn, err := grpc.DialContext(context.Background(), opts.Address, dialOpts...)
 	if err != nil {
-		return nil, fmt.Errorf("failed to connect to gRPC server: %w", err)
+		return nil, fmt.Errorf("failed to create gRPC client: %w", err)
 	}
 
 	return &Client{
@@ -106,6 +122,19 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	}, nil
 }
 
+// limitCall gives a call without a deadline one, so that a server that accepts it
+// and never answers does not block the caller for ever.
+func limitCall(limit time.Duration) grpc.UnaryClientInterceptor {
+	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if _, ok := ctx.Deadline(); !ok {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, limit)
+			defer cancel()
+		}
+		return invoker(ctx, method, req, reply, cc, opts...)
+	}
+}
+
 // defaultUseTLS decides whether to use TLS when the caller did not say. Only the
 // standard TLS port, or no port at all (gRPC then dials 443), gets TLS; a
 // development server on any other port, "localhost:50051" included, is plaintext.
@@ -114,6 +143,9 @@ func NewClient(opts ClientOptions) (*Client, error) {
 // inverted, so "localhost:50051" was dialed with TLS and failed its first RPC
 // with "first record does not look like a TLS handshake".
 func defaultUseTLS(address string) bool {
+	if strings.HasPrefix(address, "unix:") || strings.HasPrefix(address, "unix-abstract:") {
+		return false // the socket never leaves this machine
+	}
 	target := address
 	// Strip a resolver scheme such as "dns:///host:443".
 	if i := strings.LastIndex(target, "/"); i >= 0 {
@@ -167,6 +199,8 @@ type EnqueueRequest struct {
 	TimeoutSeconds *int32
 	ScheduledAt    *time.Time
 	IdempotencyKey string
+	// Tags are the job's tags. Over gRPC their values are strings.
+	Tags map[string]string
 }
 
 // Int32 returns a pointer to v, for the optional *int32 fields on
@@ -189,6 +223,7 @@ func (c *Client) Enqueue(ctx context.Context, req *EnqueueRequest) (*EnqueueResp
 		QueueName:      req.QueueName,
 		Priority:       req.Priority,
 		IdempotencyKey: req.IdempotencyKey,
+		Tags:           req.Tags,
 	}
 	if req.MaxRetries != nil {
 		pbReq.MaxRetries = *req.MaxRetries
@@ -469,8 +504,10 @@ func SetNoRetry(req *pb.FailRequest) *pb.FailRequest {
 
 // RenewLeaseRequest is the request to renew a job lease.
 type RenewLeaseRequest struct {
-	JobID         string
-	WorkerID      string
+	JobID    string
+	WorkerID string
+	// ExtensionSecs is the length of the renewed lease, 5-3600 seconds. Always set
+	// it: for 0, some servers use 300 seconds whatever the lease was.
 	ExtensionSecs int32
 	// LeaseID is the lease fencing token from the dequeued Job (Job.LeaseID).
 	// It is required: the server answers a RenewLease without it with
@@ -641,16 +678,34 @@ type WorkerHeartbeatRequest struct {
 	Status      string
 }
 
-// WorkerHeartbeat sends a worker heartbeat.
-func (c *Client) WorkerHeartbeat(ctx context.Context, req *WorkerHeartbeatRequest) error {
-	ctx = c.withAuth(ctx)
+// WorkerHeartbeatResponse is the server's answer to a worker heartbeat.
+type WorkerHeartbeatResponse struct {
+	// Acknowledged is false when the server does not know the worker: register it
+	// again.
+	Acknowledged bool
+	// ShouldDrain asks the worker to take no new jobs and finish the running ones.
+	ShouldDrain bool
+}
 
-	_, err := c.workerClient.Heartbeat(ctx, &pb.HeartbeatRequest{
+// WorkerHeartbeat sends a worker heartbeat. WorkerHeartbeatWithResponse also
+// returns what the server answers.
+func (c *Client) WorkerHeartbeat(ctx context.Context, req *WorkerHeartbeatRequest) error {
+	_, err := c.WorkerHeartbeatWithResponse(ctx, req)
+	return err
+}
+
+// WorkerHeartbeatWithResponse sends a worker heartbeat and returns the server's
+// answer.
+func (c *Client) WorkerHeartbeatWithResponse(ctx context.Context, req *WorkerHeartbeatRequest) (*WorkerHeartbeatResponse, error) {
+	resp, err := c.workerClient.Heartbeat(c.withAuth(ctx), &pb.HeartbeatRequest{
 		WorkerId:    req.WorkerID,
 		CurrentJobs: req.CurrentJobs,
 		Status:      req.Status,
 	})
-	return err
+	if err != nil {
+		return nil, err
+	}
+	return &WorkerHeartbeatResponse{Acknowledged: resp.GetAcknowledged(), ShouldDrain: resp.GetShouldDrain()}, nil
 }
 
 // DeregisterWorker deregisters a worker.

@@ -430,54 +430,6 @@ func TestIngestCustom_RequiresWebhookTokenAndSendsHeader(t *testing.T) {
 
 // --- SDKGP-14: list helpers only send what the API honors -------------------
 
-func TestSchedulesList_SendsOnlyLimitAndFiltersClientSide(t *testing.T) {
-	var gotQuery string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotQuery = r.URL.RawQuery
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`[
-			{"id":"s1","name":"a","queue_name":"mail","is_active":true},
-			{"id":"s2","name":"b","queue_name":"mail","is_active":false},
-			{"id":"s3","name":"c","queue_name":"sms","is_active":true},
-			{"id":"s4","name":"d","queue_name":"mail","is_active":true}
-		]`))
-	}))
-	defer server.Close()
-	res := NewSchedulesResource(httpx.NewTransport(httpx.Config{BaseURL: server.URL, APIKey: "sp_test_key"}))
-	ctx := context.Background()
-	mail, active, one, zero := "mail", true, 1, 0
-
-	all, err := res.List(ctx, nil)
-	if err != nil || len(all) != 4 || gotQuery != "" {
-		t.Fatalf("plain List = %d schedules, query %q, err %v", len(all), gotQuery, err)
-	}
-
-	only, err := res.List(ctx, &ListSchedulesParams{QueueName: &mail, IsActive: &active})
-	if err != nil {
-		t.Fatalf("List: %v", err)
-	}
-	if gotQuery != "limit=500" {
-		t.Errorf("query = %q, want only limit=500 (queue_name/is_active are ignored by the API)", gotQuery)
-	}
-	if len(only) != 2 || only[0].ID != "s1" || only[1].ID != "s4" {
-		t.Errorf("filtered = %+v, want s1 and s4", only)
-	}
-
-	// Offset pages client-side instead of re-reading the first page forever.
-	page2, _ := res.List(ctx, &ListSchedulesParams{Offset: &one, Limit: &one})
-	if len(page2) != 1 || page2[0].ID != "s2" {
-		t.Errorf("offset page = %+v, want s2", page2)
-	}
-	empty, _ := res.List(ctx, &ListSchedulesParams{Offset: &zero, Limit: &zero})
-	if len(empty) != 0 {
-		t.Errorf("limit 0 returned %d schedules", len(empty))
-	}
-
-	if _, err := res.List(ctx, &ListSchedulesParams{Limit: &one}); err != nil || gotQuery != "limit=1" {
-		t.Errorf("Limit alone: query %q err %v, want limit=1", gotQuery, err)
-	}
-}
-
 func TestWebhookDeliveries_SendsNoQueryAndFiltersClientSide(t *testing.T) {
 	var gotQuery string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

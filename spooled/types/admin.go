@@ -112,6 +112,11 @@ type CustomWebhookRequest struct {
 
 // CustomWebhookResponse is the response from ingesting a custom webhook.
 type CustomWebhookResponse struct {
-	JobID   string `json:"job_id"`
-	Created bool   `json:"created"`
+	JobID     string `json:"job_id"`
+	QueueName string `json:"queue_name"`
+	Status    string `json:"status"`
+	// Created is never sent.
+	//
+	// Deprecated: always false.
+	Created bool `json:"created"`
 }

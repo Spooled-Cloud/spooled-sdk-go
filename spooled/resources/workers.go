@@ -2,7 +2,6 @@ package resources
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/spooled-cloud/spooled-sdk-go/internal/httpx"
@@ -30,20 +29,21 @@ const (
 
 // Worker represents a worker.
 type Worker struct {
-	ID             string         `json:"id"`
-	OrganizationID string         `json:"organization_id"`
-	QueueName      string         `json:"queue_name"`
-	QueueNames     []string       `json:"queue_names,omitempty"`
-	Hostname       string         `json:"hostname"`
-	WorkerType     *string        `json:"worker_type,omitempty"`
-	MaxConcurrency int            `json:"max_concurrency"`
-	CurrentJobs    int            `json:"current_jobs"`
-	Status         WorkerStatus   `json:"status"`
-	LastHeartbeat  time.Time      `json:"last_heartbeat"`
-	Metadata       map[string]any `json:"metadata"`
-	Version        *string        `json:"version,omitempty"`
-	RegisteredAt   time.Time      `json:"registered_at"`
-	UpdatedAt      time.Time      `json:"updated_at"`
+	ID             string       `json:"id"`
+	OrganizationID string       `json:"organization_id"`
+	QueueName      string       `json:"queue_name"`
+	QueueNames     []string     `json:"queue_names,omitempty"`
+	Hostname       string       `json:"hostname"`
+	WorkerType     *string      `json:"worker_type,omitempty"`
+	MaxConcurrency int          `json:"max_concurrency"`
+	CurrentJobs    int          `json:"current_jobs"`
+	Status         WorkerStatus `json:"status"`
+	LastHeartbeat  time.Time    `json:"last_heartbeat"`
+	// Metadata is nil when the stored value is not a JSON object.
+	Metadata     map[string]any `json:"metadata"`
+	Version      *string        `json:"version,omitempty"`
+	RegisteredAt time.Time      `json:"registered_at"`
+	UpdatedAt    time.Time      `json:"updated_at"`
 	// JobsProcessed counts the jobs this worker completed (API 0.1.122 or
 	// later; 0 from older servers).
 	JobsProcessed int64 `json:"jobs_processed"`
@@ -77,7 +77,9 @@ func (r *WorkersResource) ListSummaries(ctx context.Context) ([]WorkerSummary, e
 	return result, nil
 }
 
-// List retrieves worker summaries as legacy Worker values.
+// List retrieves worker summaries as legacy Worker values. The list has no
+// OrganizationID, WorkerType, Metadata, Version, RegisteredAt and UpdatedAt; these
+// fields stay empty.
 //
 // Deprecated: use ListSummaries for the exact list response shape, or Get for full details.
 func (r *WorkersResource) List(ctx context.Context) ([]Worker, error) {
@@ -106,7 +108,11 @@ func (r *WorkersResource) List(ctx context.Context) ([]Worker, error) {
 // Get retrieves a specific worker.
 func (r *WorkersResource) Get(ctx context.Context, id string) (*Worker, error) {
 	var result Worker
-	if err := r.base.Get(ctx, fmt.Sprintf("/api/v1/workers/%s", id), &result); err != nil {
+	path, err := idPath("/api/v1/workers/%s", "worker id", id)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Get(ctx, path, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -162,10 +168,18 @@ type WorkerHeartbeatRequest struct {
 // (see Base.PostAck): a worker that misses heartbeats for two minutes is marked
 // offline and its jobs are released.
 func (r *WorkersResource) Heartbeat(ctx context.Context, id string, req *WorkerHeartbeatRequest) error {
-	return r.base.PostAck(ctx, fmt.Sprintf("/api/v1/workers/%s/heartbeat", id), req, nil)
+	path, err := idPath("/api/v1/workers/%s/heartbeat", "worker id", id)
+	if err != nil {
+		return err
+	}
+	return r.base.PostAck(ctx, path, req, nil)
 }
 
 // Deregister removes a worker registration.
 func (r *WorkersResource) Deregister(ctx context.Context, id string) error {
-	return r.base.Post(ctx, fmt.Sprintf("/api/v1/workers/%s/deregister", id), nil, nil)
+	path, err := idPath("/api/v1/workers/%s/deregister", "worker id", id)
+	if err != nil {
+		return err
+	}
+	return r.base.Post(ctx, path, nil, nil)
 }

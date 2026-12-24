@@ -1,5 +1,10 @@
 // Package types provides request and response types for the Spooled API.
 //
+// The methods of this SDK take and return the types of package resources, not
+// these. Use this package for its pointer helpers (Int, String, Bool...) or to
+// encode requests yourself; fields the API gained later may exist in resources
+// only.
+//
 // All types in this package are designed to be serialized to/from JSON with
 // snake_case field names as expected by the Spooled API.
 //
@@ -8,7 +13,7 @@
 // Optional fields are represented as pointers. Helper functions are provided
 // to create pointers to values:
 //
-//	req := &types.CreateJobRequest{
+//	req := &resources.CreateJobRequest{
 //		QueueName: "emails",
 //		Payload:   payload,
 //		Priority:  types.Int(100),     // optional priority

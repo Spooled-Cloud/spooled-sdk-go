@@ -75,6 +75,8 @@ func TestDefaultUseTLS(t *testing.T) {
 		"[::1]:50051":             false,
 		"grpc.example.com:8443":   false, // TLS here needs an explicit UseTLS
 		"passthrough:///svc:9000": false,
+		"unix:///run/grpc.sock":   false, // never leaves the machine
+		"unix:grpc.sock":          false,
 	}
 	for addr, want := range cases {
 		if got := defaultUseTLS(addr); got != want {

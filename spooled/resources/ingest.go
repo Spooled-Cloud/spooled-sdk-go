@@ -3,7 +3,6 @@ package resources
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/url"
 	"time"
@@ -64,9 +63,13 @@ func (r *IngestResource) Custom(ctx context.Context, orgID string, req *CustomWe
 
 // CustomWithToken ingests a custom webhook using a webhook token via the X-Webhook-Token header.
 func (r *IngestResource) CustomWithToken(ctx context.Context, orgID, webhookToken string, req *CustomWebhookRequest) (*CustomWebhookResponse, error) {
+	path, err := idPath("/api/v1/webhooks/%s/custom", "organization id", orgID)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := r.base.transport.Do(ctx, &httpx.Request{
 		Method: http.MethodPost,
-		Path:   fmt.Sprintf("/api/v1/webhooks/%s/custom", orgID),
+		Path:   path,
 		Body:   req,
 		Headers: map[string]string{
 			"X-Webhook-Token": webhookToken,
@@ -129,11 +132,29 @@ type ListInboundDeliveriesParams struct {
 	Offset *int `json:"offset,omitempty"`
 }
 
+// InboundDeliveriesPage is one page of the inbound webhook log.
+type InboundDeliveriesPage struct {
+	Deliveries []InboundWebhookDelivery
+	// HasMore is the API's X-Has-More header: true when more entries follow.
+	HasMore bool
+}
+
 // ListDeliveries returns the inbound webhook log
 // (GET /webhooks/deliveries): the requests to POST /webhooks/{org_id}/custom
 // the API accepted, newest first. The log is organization-wide, so an API key
-// restricted to some queues is refused (403).
+// restricted to some queues is refused (403). ListDeliveriesPage also reports
+// whether more follow.
 func (r *IngestResource) ListDeliveries(ctx context.Context, params *ListInboundDeliveriesParams) ([]InboundWebhookDelivery, error) {
+	page, err := r.ListDeliveriesPage(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+	return page.Deliveries, nil
+}
+
+// ListDeliveriesPage returns one page of the inbound webhook log together with
+// the X-Has-More hint.
+func (r *IngestResource) ListDeliveriesPage(ctx context.Context, params *ListInboundDeliveriesParams) (*InboundDeliveriesPage, error) {
 	query := url.Values{}
 	if params != nil {
 		if params.Status != nil {
@@ -145,14 +166,16 @@ func (r *IngestResource) ListDeliveries(ctx context.Context, params *ListInbound
 		}
 		AddPaginationParams(query, params.Limit, params.Offset)
 	}
-	var result []InboundWebhookDelivery
-	if err := r.base.GetWithQuery(ctx, "/api/v1/webhooks/deliveries", query, &result); err != nil {
+	page := InboundDeliveriesPage{Deliveries: []InboundWebhookDelivery{}}
+	hasMore, err := r.base.getPage(ctx, "/api/v1/webhooks/deliveries", query, &page.Deliveries)
+	if err != nil {
 		return nil, err
 	}
-	if result == nil {
-		result = []InboundWebhookDelivery{}
+	if page.Deliveries == nil {
+		page.Deliveries = []InboundWebhookDelivery{}
 	}
-	return result, nil
+	page.HasMore = hasMore
+	return &page, nil
 }
 
 // GitHubIngestOptions configures GitHub webhook ingestion.

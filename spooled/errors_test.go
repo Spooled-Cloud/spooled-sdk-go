@@ -150,6 +150,7 @@ func TestIsRetryable_NotBroken(t *testing.T) {
 		httpx.ParseErrorFromResponse(http.StatusInternalServerError, nil, http.Header{}),
 		httpx.ParseErrorFromResponse(http.StatusTooManyRequests, nil, http.Header{}),
 		httpx.NewNetworkError(errors.New("connection refused")),
+		httpx.ParseErrorFromResponse(http.StatusNotFound, []byte("404 page not found"), http.Header{}), // a proxy, not the API
 	}
 	for _, err := range retryable {
 		if !spooled.IsRetryable(err) {
@@ -158,7 +159,7 @@ func TestIsRetryable_NotBroken(t *testing.T) {
 	}
 
 	nonRetryable := []error{
-		httpx.ParseErrorFromResponse(http.StatusNotFound, nil, http.Header{}),
+		httpx.ParseErrorFromResponse(http.StatusNotFound, []byte(`{"code":"NOT_FOUND","message":"Resource not found"}`), http.Header{}),
 		httpx.ParseErrorFromResponse(http.StatusBadRequest, nil, http.Header{}),
 		httpx.NewCircuitBreakerOpenError(),
 	}

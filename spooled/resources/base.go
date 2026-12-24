@@ -4,6 +4,7 @@ package resources
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -62,6 +63,50 @@ func (b *Base) GetWithQuery(ctx context.Context, path string, query url.Values, 
 		return err
 	}
 	return decodeResponse(resp, result)
+}
+
+// idPath fills an id into a path. An id that cannot be one segment of the path is
+// refused before anything is sent; see httpx.IDSegment.
+func idPath(format, what, id string) (string, error) {
+	segment, err := httpx.IDSegment(what, id)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(format, segment), nil
+}
+
+// namePath fills a queue name into a path, escaped.
+func namePath(format, what, name string) (string, error) {
+	segment, err := httpx.NameSegment(what, name)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(format, segment), nil
+}
+
+// jobPath and organizationPath fill in an id where some words are routes of their
+// own: GET /jobs/stats answers 200 with something that is not a job.
+func jobPath(format, id string) (string, error) {
+	switch id {
+	case "bulk", "claim", "dlq", "stats", "status":
+		return "", reservedID("job id", id)
+	}
+	return idPath(format, "job id", id)
+}
+
+func organizationPath(format, id string) (string, error) {
+	switch id {
+	case "billing-email", "check-slug", "generate-slug", "usage", "webhook-token":
+		return "", reservedID("organization id", id)
+	}
+	return idPath(format, "organization id", id)
+}
+
+func reservedID(what, id string) error {
+	return &httpx.ValidationError{APIError: &httpx.APIError{
+		Code:    httpx.CodeInvalidPathParameter,
+		Message: fmt.Sprintf("invalid %s %q: it names another route of the API", what, id),
+	}}
 }
 
 // hasMoreHeader is the response header with which the list endpoints say
@@ -196,6 +241,20 @@ func (b *Base) AdminGet(ctx context.Context, path string, result any) error {
 	return decodeResponse(resp, result)
 }
 
+// adminGetWithQuery performs a GET request with admin key and query parameters.
+func (b *Base) adminGetWithQuery(ctx context.Context, path string, query url.Values, result any) error {
+	resp, err := b.transport.Do(ctx, &httpx.Request{
+		Method:      http.MethodGet,
+		Path:        path,
+		Query:       valuestoMap(query),
+		UseAdminKey: true,
+	})
+	if err != nil {
+		return err
+	}
+	return decodeResponse(resp, result)
+}
+
 // AdminPost performs a POST request with admin key.
 func (b *Base) AdminPost(ctx context.Context, path string, body any, result any) error {
 	resp, err := b.transport.Do(ctx, &httpx.Request{
@@ -266,11 +325,21 @@ func decodeResponse(resp *httpx.Response, result any) error {
 	if err != nil {
 		return fmt.Errorf("failed to marshal: %w", err)
 	}
-	if err := unmarshalJSON(data, result); err != nil {
+	if err := unmarshalJSON(data, result); err != nil && !isFreeFormMismatch(err) {
 		return err
 	}
 	restoreNumbers(reflect.ValueOf(result))
 	return nil
+}
+
+// isFreeFormMismatch reports whether decoding met another JSON value where a
+// field is a map[string]any. Settings and metadata may hold any JSON value on the
+// server, and one row written that way must not make a whole list unreadable: the
+// field stays nil, everything else is decoded (encoding/json goes on after such an
+// error).
+func isFreeFormMismatch(err error) bool {
+	var mismatch *json.UnmarshalTypeError
+	return errors.As(err, &mismatch) && mismatch.Type == reflect.TypeFor[map[string]any]()
 }
 
 // valuestoMap converts url.Values to map[string]string (taking first value).

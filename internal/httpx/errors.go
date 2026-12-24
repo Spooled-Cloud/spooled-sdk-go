@@ -1,9 +1,11 @@
 package httpx
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,6 +21,27 @@ type APIError struct {
 	RequestID  string         `json:"request_id,omitempty"`
 	RawBody    []byte         `json:"-"`
 	Err        error          `json:"-"`
+	// RetryAfter is how long the server asked to wait before the next try (the
+	// Retry-After header, sent with 429 and 503), 0 when it did not say.
+	RetryAfter time.Duration `json:"-"`
+
+	// unsent is true when no connection was made, so the server never saw the
+	// request.
+	unsent bool
+	// mayHaveLanded: see MayHaveLanded.
+	mayHaveLanded bool
+	// foreign is true for an answer that does not come from the API; see isFromAPI.
+	foreign bool
+}
+
+// MayHaveLanded reports whether the call that ended with err may have been carried
+// out: one of its attempts reached a server and got no answer, or a 5xx or 408,
+// which can come from a gateway in front of it. A "not found" or "already done"
+// for a repeated request can then be the result of the first one. A 429 or a
+// refused connection is no such attempt.
+func MayHaveLanded(err error) bool {
+	apiErr, ok := AsAPIError(err)
+	return ok && apiErr.mayHaveLanded
 }
 
 // Error implements the error interface.
@@ -32,6 +55,9 @@ func (e *APIError) Error() string {
 	if e.Code != "" {
 		return fmt.Sprintf("[%d] %s", e.StatusCode, e.Code)
 	}
+	if e.foreign && e.StatusCode < 500 {
+		return fmt.Sprintf("[%d] not an answer of the API but of something in front of it", e.StatusCode)
+	}
 	return fmt.Sprintf("[%d] unknown error", e.StatusCode)
 }
 
@@ -40,13 +66,60 @@ func (e *APIError) Unwrap() error {
 	return e.Err
 }
 
-// IsRetryable returns true if the error is retryable: 5xx, 408 and 429. Every
-// other 4xx is a deterministic rejection and retrying it cannot succeed.
+// IsRetryable returns true if the error is retryable: 5xx, 408, 429, and a 403 or
+// 404 that does not come from the API. Every other 4xx is a deterministic rejection
+// and retrying it cannot succeed.
 func (e *APIError) IsRetryable() bool {
 	if e.StatusCode >= 500 && e.StatusCode < 600 {
 		return true
 	}
-	return e.StatusCode == http.StatusTooManyRequests || e.StatusCode == http.StatusRequestTimeout
+	return e.StatusCode == http.StatusTooManyRequests || e.StatusCode == http.StatusRequestTimeout ||
+		e.foreign && (e.StatusCode == http.StatusForbidden || e.StatusCode == http.StatusNotFound)
+}
+
+// apiVersionHeader is on the answers of the API routes, plain-text ones of older
+// servers included.
+const apiVersionHeader = "X-Api-Version"
+
+// isFromAPI reports whether an answer comes from the API and not from something in
+// front of it: it has the version header, or an error body with a text code and a
+// text message. While the backend restarts, a proxy answers for it.
+func isFromAPI(headers http.Header, body []byte) bool {
+	if headers.Get(apiVersionHeader) != "" {
+		return true
+	}
+	var answer struct {
+		Code    *string `json:"code"`
+		Message *string `json:"message"`
+	}
+	return json.Unmarshal(body, &answer) == nil && answer.Code != nil && answer.Message != nil
+}
+
+// FromAPI reports whether err is an error answer of the API itself.
+func FromAPI(err error) bool {
+	apiErr, ok := AsAPIError(err)
+	return ok && apiErr.StatusCode > 0 && !apiErr.foreign
+}
+
+// FromProxy reports whether err is the answer of something in front of the API. It
+// is an outage, whatever its status, and says nothing about what was asked.
+func FromProxy(err error) bool {
+	apiErr, ok := AsAPIError(err)
+	return ok && apiErr.foreign
+}
+
+// ReadRefusal reads an error answer that Transport did not read: the code in it, and
+// whether it comes from the API.
+func ReadRefusal(resp *http.Response) (code string, fromAPI bool) {
+	var body []byte
+	if resp.Body != nil {
+		body, _ = io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	}
+	var answer struct {
+		Code string `json:"code"`
+	}
+	_ = json.Unmarshal(body, &answer)
+	return answer.Code, isFromAPI(resp.Header, body)
 }
 
 // AuthenticationError represents a 401 error.
@@ -172,8 +245,14 @@ func (e *TimeoutError) Unwrap() error { return e.APIError }
 // IsRetryable always returns true for timeout errors.
 func (e *TimeoutError) IsRetryable() bool { return true }
 
+// ErrCircuitOpen is matched (errors.Is) by a CircuitBreakerOpenError.
+var ErrCircuitOpen = errors.New("circuit breaker is open")
+
 // CircuitBreakerOpenError represents a circuit breaker open error.
 type CircuitBreakerOpenError struct{ *APIError }
+
+// Is reports a match for ErrCircuitOpen.
+func (e *CircuitBreakerOpenError) Is(target error) bool { return target == ErrCircuitOpen }
 
 // Unwrap returns the underlying API error.
 func (e *CircuitBreakerOpenError) Unwrap() error { return e.APIError }
@@ -187,6 +266,8 @@ func ParseErrorFromResponse(statusCode int, body []byte, headers http.Header) er
 		StatusCode: statusCode,
 		RequestID:  headers.Get("X-Request-ID"),
 		RawBody:    body,
+		RetryAfter: parseRetryAfter(headers.Get("Retry-After")),
+		foreign:    !isFromAPI(headers, body),
 	}
 
 	// Parse JSON body.
@@ -262,17 +343,27 @@ func parseDetails(raw json.RawMessage) map[string]any {
 	return nil
 }
 
+// parseRetryAfter reads a Retry-After header: seconds or an HTTP date. A value
+// that is missing, unreadable or in the past is 0.
+func parseRetryAfter(value string) time.Duration {
+	const longest = 365 * 24 * time.Hour // keeps the multiplication from overflowing
+	wait := time.Duration(0)
+	if secs, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64); err == nil {
+		if secs > int64(longest/time.Second) {
+			return longest
+		}
+		wait = time.Duration(secs) * time.Second
+	} else if at, err := http.ParseTime(value); err == nil {
+		wait = time.Until(at)
+	}
+	return max(wait, 0)
+}
+
 func parseRateLimitError(baseErr *APIError, headers http.Header) *RateLimitError {
 	err := &RateLimitError{APIError: baseErr}
 	err.Quota = parseQuotaInfo(baseErr, headers)
 
-	if retryAfter := headers.Get("Retry-After"); retryAfter != "" {
-		if secs, parseErr := strconv.Atoi(retryAfter); parseErr == nil {
-			err.RetryAfter = time.Duration(secs) * time.Second
-		} else if t, parseErr := time.Parse(time.RFC1123, retryAfter); parseErr == nil {
-			err.RetryAfter = time.Until(t)
-		}
-	}
+	err.RetryAfter = baseErr.RetryAfter
 
 	// Try both canonical and non-canonical header names
 	if limit := headers.Get("X-Ratelimit-Limit"); limit != "" {
@@ -364,27 +455,14 @@ func NewCircuitBreakerOpenError() *CircuitBreakerOpenError {
 	}
 }
 
-// IsRetryable returns true if the error is retryable.
+// IsRetryable returns true if the error is, or wraps, a retryable error. An
+// error of a call the caller canceled is not retryable, whatever else it wraps.
 func IsRetryable(err error) bool {
-	if err == nil {
+	if errors.Is(err, context.Canceled) {
 		return false
 	}
-
-	// Check for retryable interface
-	type retryable interface {
-		IsRetryable() bool
-	}
-	if r, ok := err.(retryable); ok {
-		return r.IsRetryable()
-	}
-
-	// Check for base APIError
-	var apiErr *APIError
-	if errors.As(err, &apiErr) {
-		return apiErr.IsRetryable()
-	}
-
-	return false
+	var r interface{ IsRetryable() bool }
+	return errors.As(err, &r) && r.IsRetryable()
 }
 
 // IsAuthenticationError returns true if the error is a 401 error.

@@ -96,6 +96,17 @@ type MeResponse struct {
 	Queues         []string  `json:"queues"`
 	IssuedAt       time.Time `json:"issued_at"`
 	ExpiresAt      time.Time `json:"expires_at"`
+	// Organization is the organization of the session.
+	Organization *MeOrganization `json:"organization,omitempty"`
+}
+
+// MeOrganization is the organization in a MeResponse.
+type MeOrganization struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Slug         string   `json:"slug"`
+	PlanTier     PlanTier `json:"plan_tier"`
+	BillingEmail *string  `json:"billing_email,omitempty"`
 }
 
 // Me retrieves information about the current authenticated session.
@@ -172,6 +183,9 @@ func (r *AuthResource) Validate(ctx context.Context, req *ValidateRequest) (*Val
 // StartEmailLoginRequest is the request to start email login.
 type StartEmailLoginRequest struct {
 	Email string `json:"email"`
+	// TurnstileToken is the answer of the Cloudflare Turnstile widget. A server
+	// that uses Turnstile refuses the request without it.
+	TurnstileToken string `json:"turnstile_token,omitempty"`
 }
 
 // StartEmailLoginResponse is POST /auth/email/start.
@@ -230,6 +244,10 @@ type VerifyEmailResponse struct {
 	RefreshExpiresIn int    `json:"refresh_expires_in,omitempty"`
 	SignupToken      string `json:"signup_token,omitempty"`
 	Email            string `json:"email,omitempty"`
+	// UnverifiedOrgExists (type "signup"): an organization has this address as a
+	// billing email it never confirmed. Its owner should sign in with an API key
+	// and confirm it instead of signing up again.
+	UnverifiedOrgExists bool `json:"unverified_org_exists,omitempty"`
 }
 
 // VerifyEmail verifies an email login code.
@@ -240,6 +258,43 @@ type VerifyEmailResponse struct {
 func (r *AuthResource) VerifyEmail(ctx context.Context, req *VerifyEmailRequest) (*VerifyEmailResponse, error) {
 	var result VerifyEmailResponse
 	if err := r.base.Post(ctx, "/api/v1/auth/email/verify", req, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// CompleteSignupRequest is the request to finish an email signup.
+type CompleteSignupRequest struct {
+	// SignupToken comes from VerifyEmail (type "signup").
+	SignupToken string `json:"signup_token"`
+	Name        string `json:"name"`
+	Slug        string `json:"slug"`
+}
+
+// CompleteSignupResponse is the new organization with its first API key.
+type CompleteSignupResponse struct {
+	Organization SignupOrganization `json:"organization"`
+	// APIKey is the raw key. It is shown only once.
+	APIKey       string `json:"api_key"`
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	TokenType    string `json:"token_type"`
+	ExpiresIn    int    `json:"expires_in"`
+}
+
+// SignupOrganization is the organization a signup created.
+type SignupOrganization struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Slug         string `json:"slug"`
+	BillingEmail string `json:"billing_email"`
+}
+
+// CompleteSignup creates the organization of a new user, the last step after
+// StartEmailLogin and VerifyEmail.
+func (r *AuthResource) CompleteSignup(ctx context.Context, req *CompleteSignupRequest) (*CompleteSignupResponse, error) {
+	var result CompleteSignupResponse
+	if err := r.base.Post(ctx, "/api/v1/auth/signup/complete", req, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil

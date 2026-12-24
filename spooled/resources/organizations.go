@@ -2,7 +2,8 @@ package resources
 
 import (
 	"context"
-	"fmt"
+	"encoding/json"
+	"errors"
 	"net/url"
 	"time"
 
@@ -45,6 +46,23 @@ type Organization struct {
 	StripeCancelAtPeriodEnd  *bool          `json:"stripe_cancel_at_period_end,omitempty"`
 	CreatedAt                time.Time      `json:"created_at"`
 	UpdatedAt                time.Time      `json:"updated_at"`
+
+	// Usage is filled by Admin().ListOrganizations only.
+	Usage *AdminUsage `json:"usage,omitempty"`
+	// UsageInfo, APIKeysCount and TotalJobs are filled by Admin().GetOrganization
+	// only.
+	UsageInfo    *UsageInfo `json:"usage_info,omitempty"`
+	APIKeysCount *int64     `json:"api_keys_count,omitempty"`
+	TotalJobs    *int64     `json:"total_jobs,omitempty"`
+}
+
+// AdminUsage is what an organization uses now, as the admin list shows it.
+type AdminUsage struct {
+	JobsToday  int64 `json:"jobs_today"`
+	ActiveJobs int64 `json:"active_jobs"`
+	Queues     int64 `json:"queues"`
+	Workers    int64 `json:"workers"`
+	APIKeys    int64 `json:"api_keys"`
 }
 
 // List retrieves all organizations for the current user.
@@ -81,7 +99,11 @@ func (r *OrganizationsResource) Create(ctx context.Context, req *CreateOrganizat
 // Get retrieves a specific organization.
 func (r *OrganizationsResource) Get(ctx context.Context, id string) (*Organization, error) {
 	var result Organization
-	if err := r.base.Get(ctx, fmt.Sprintf("/api/v1/organizations/%s", id), &result); err != nil {
+	path, err := organizationPath("/api/v1/organizations/%s", id)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Get(ctx, path, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -89,15 +111,38 @@ func (r *OrganizationsResource) Get(ctx context.Context, id string) (*Organizati
 
 // UpdateOrganizationRequest is the request to update an organization.
 type UpdateOrganizationRequest struct {
-	Name         *string        `json:"name,omitempty"`
-	BillingEmail *string        `json:"billing_email,omitempty"`
-	Settings     map[string]any `json:"settings,omitempty"`
+	Name         *string `json:"name,omitempty"`
+	BillingEmail *string `json:"billing_email,omitempty"`
+	// Settings replaces the settings. An empty map is not sent; set ClearSettings
+	// to remove all settings (the webhook token stays).
+	Settings      map[string]any `json:"settings,omitempty"`
+	ClearSettings bool           `json:"-"`
+}
+
+// MarshalJSON encodes the request, turning ClearSettings into the explicit empty
+// object that removes the settings.
+func (r UpdateOrganizationRequest) MarshalJSON() ([]byte, error) {
+	type payload UpdateOrganizationRequest
+	if !r.ClearSettings {
+		return json.Marshal(payload(r))
+	}
+	if len(r.Settings) > 0 {
+		return nil, errors.New("spooled: UpdateOrganizationRequest sets both Settings and ClearSettings; set exactly one")
+	}
+	return json.Marshal(struct {
+		payload
+		Settings struct{} `json:"settings"`
+	}{payload: payload(r)})
 }
 
 // Update updates an organization.
 func (r *OrganizationsResource) Update(ctx context.Context, id string, req *UpdateOrganizationRequest) (*Organization, error) {
 	var result Organization
-	if err := r.base.Put(ctx, fmt.Sprintf("/api/v1/organizations/%s", id), req, &result); err != nil {
+	path, err := organizationPath("/api/v1/organizations/%s", id)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Put(ctx, path, req, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -105,7 +150,11 @@ func (r *OrganizationsResource) Update(ctx context.Context, id string, req *Upda
 
 // Delete deletes an organization.
 func (r *OrganizationsResource) Delete(ctx context.Context, id string) error {
-	return r.base.Delete(ctx, fmt.Sprintf("/api/v1/organizations/%s", id))
+	path, err := organizationPath("/api/v1/organizations/%s", id)
+	if err != nil {
+		return err
+	}
+	return r.base.Delete(ctx, path)
 }
 
 // UsageInfo represents organization usage information.
@@ -189,10 +238,42 @@ type OrganizationMember struct {
 // Members retrieves members of an organization.
 func (r *OrganizationsResource) Members(ctx context.Context, id string) ([]OrganizationMember, error) {
 	var result []OrganizationMember
-	if err := r.base.Get(ctx, fmt.Sprintf("/api/v1/organizations/%s/members", id), &result); err != nil {
+	path, err := organizationPath("/api/v1/organizations/%s/members", id)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Get(ctx, path, &result); err != nil {
 		return nil, err
 	}
 	return result, nil
+}
+
+// BillingEmailVerification is the state of the organization's billing email.
+type BillingEmailVerification struct {
+	// Status is "code_sent" or "verified".
+	Status string `json:"status"`
+	// EmailSentTo is the masked address the code went to.
+	EmailSentTo *string `json:"email_sent_to,omitempty"`
+}
+
+// StartBillingEmailVerification sends a code to the organization's billing email
+// (or to the address it is about to be changed to). An address that is verified
+// already gets none.
+func (r *OrganizationsResource) StartBillingEmailVerification(ctx context.Context) (*BillingEmailVerification, error) {
+	var result BillingEmailVerification
+	if err := r.base.Post(ctx, "/api/v1/organizations/billing-email/verification", nil, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// VerifyBillingEmail confirms the billing email with the code sent to it.
+func (r *OrganizationsResource) VerifyBillingEmail(ctx context.Context, code string) (*BillingEmailVerification, error) {
+	var result BillingEmailVerification
+	if err := r.base.Post(ctx, "/api/v1/organizations/billing-email/verify", map[string]string{"code": code}, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
 }
 
 // CheckSlugResponse is the response from checking slug availability.

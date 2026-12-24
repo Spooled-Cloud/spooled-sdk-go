@@ -32,7 +32,9 @@ type AuthenticationError = httpx.AuthenticationError
 // AuthorizationError represents a 403 error.
 type AuthorizationError = httpx.AuthorizationError
 
-// NotFoundError represents a 404 error.
+// NotFoundError represents a 404 error. A proxy in front of the API answers with one
+// too, when it has no route while the backend restarts. That is an outage and does
+// not say that the thing you asked for does not exist: IsRetryable is true for it.
 type NotFoundError = httpx.NotFoundError
 
 // ConflictError represents a 409 error.
@@ -56,7 +58,11 @@ type ServerError = httpx.ServerError
 // NetworkError represents a network-level error. It is always retryable.
 type NetworkError = httpx.NetworkError
 
-// TimeoutError represents a timeout error. It is always retryable.
+// TimeoutError says that no answer came in time. It is retryable. When the deadline
+// of the context has passed, the error is a TimeoutError. When the client's own
+// timeout (WithTimeout) has, it is a NetworkError that wraps one: errors.As finds
+// both. A call whose context was canceled returns an error that wraps
+// context.Canceled instead.
 type TimeoutError = httpx.TimeoutError
 
 // CircuitBreakerOpenError is returned when the circuit breaker is open.
@@ -87,30 +93,11 @@ func AsSpooledError(err error) (*APIError, bool) {
 	return nil, false
 }
 
-// IsRetryable returns true if the error is retryable (5xx, 408, a rate-limit
-// 429, network, or timeout errors). A plan-quota 429 is not retryable.
-func IsRetryable(err error) bool {
-	if err == nil {
-		return false
-	}
-
-	// Check for typed error interfaces first (ServerError, NetworkError,
-	// TimeoutError, and CircuitBreakerOpenError override IsRetryable).
-	type retryable interface {
-		IsRetryable() bool
-	}
-	if r, ok := err.(retryable); ok {
-		return r.IsRetryable()
-	}
-
-	// Fall back to the base APIError, which classifies by status code.
-	var spErr *APIError
-	if errors.As(err, &spErr) {
-		return spErr.IsRetryable()
-	}
-
-	return false
-}
+// IsRetryable returns true if the error is, or wraps, a retryable one (5xx, 408,
+// a rate-limit 429, a 403 or 404 that does not come from the API but from a proxy in
+// front of it, network, or timeout errors). A plan-quota 429 is not retryable, and neither is a call that was
+// canceled.
+func IsRetryable(err error) bool { return httpx.IsRetryable(err) }
 
 // IsAuthenticationError returns true if the error is a 401 authentication error.
 func IsAuthenticationError(err error) bool {
@@ -182,8 +169,12 @@ var (
 	// ErrInvalidAPIKey is returned when the API key format is invalid.
 	ErrInvalidAPIKey = errors.New("invalid API key format: must start with sk_live_, sk_test_, sp_live_, or sp_test_")
 
-	// ErrCircuitOpen is returned when the circuit breaker is open.
-	ErrCircuitOpen = errors.New("circuit breaker is open")
+	// ErrCircuitOpen is matched (errors.Is) by the CircuitBreakerOpenError that a
+	// call returns when the circuit breaker is open.
+	ErrCircuitOpen = httpx.ErrCircuitOpen
+
+	// ErrClientClosed is returned by Client.GRPC after Client.Close.
+	ErrClientClosed = errors.New("the client is closed")
 
 	// ErrUnsupported is matched (errors.Is) by every error from an SDK method
 	// whose operation the Spooled API does not offer.

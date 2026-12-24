@@ -459,13 +459,21 @@ func countLines(lines []string, want string) int {
 	return n
 }
 
-// TestProto_MatchesBackendProto compares the bundled proto with the backend's
-// when the backend repository is checked out next to this one (the workspace
-// layout scripts/generate_grpc.sh expects). It is skipped elsewhere, such as
-// in this repository's own CI. sdkProtoOverrides are the only differences it
-// accepts.
+// TestProto_MatchesBackendProto compares the bundled proto with the backend's: the
+// file SPOOLED_BACKEND_PROTO names (this repository's CI checks it out), or the one
+// of a backend repository next to this one (the workspace layout
+// scripts/generate_grpc.sh expects). Without either it is skipped.
+// sdkProtoOverrides are the only differences it accepts.
 func TestProto_MatchesBackendProto(t *testing.T) {
-	backend, err := os.ReadFile(filepath.Join("..", "..", "..", "spooled-backend", "proto", "spooled.proto"))
+	path := os.Getenv("SPOOLED_BACKEND_PROTO")
+	named := path != ""
+	if !named {
+		path = filepath.Join("..", "..", "..", "spooled-backend", "proto", "spooled.proto")
+	}
+	backend, err := os.ReadFile(path)
+	if err != nil && named {
+		t.Fatalf("SPOOLED_BACKEND_PROTO: %v", err)
+	}
 	if err != nil {
 		t.Skipf("backend proto not available: %v", err)
 	}

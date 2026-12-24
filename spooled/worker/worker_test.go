@@ -119,10 +119,10 @@ func TestWorker_EchoesLeaseID(t *testing.T) {
 			QueueName:    "q",
 			Concurrency:  3,
 			PollInterval: 25 * time.Millisecond,
-			// LeaseDuration 2s at fraction 0.5 gives a 1s job-heartbeat
+			// LeaseDuration 5s at fraction 0.2 gives a 1s job-heartbeat
 			// ticker; the handler runs longer so each job renews once.
-			LeaseDuration:     2,
-			HeartbeatFraction: 0.5,
+			LeaseDuration:     5,
+			HeartbeatFraction: 0.2,
 		},
 	)
 
@@ -199,17 +199,16 @@ func TestWorker_ExecutionIdentitySurvivesReplacementLease(t *testing.T) {
 	oldLease, newLease := "lease-old", "lease-new"
 	oldExecution := &activeJob{jobID: "same-job", queueName: "q", workerID: "w-test", leaseID: &oldLease}
 	newExecution := &activeJob{jobID: "same-job", queueName: "q", workerID: "w-test", leaseID: &newLease}
-	w.activeJobs.Store(oldExecution.jobID, oldExecution)
-	w.activeJobs.Store(newExecution.jobID, newExecution)
+	w.activeJobs.Store(oldExecution, struct{}{})
+	w.activeJobs.Store(newExecution, struct{}{})
 
-	w.completeJob(oldExecution, map[string]any{"ok": true}, time.Second)
-	w.activeJobs.CompareAndDelete(oldExecution.jobID, oldExecution)
+	w.reportCompletion(oldExecution, map[string]any{"ok": true}, time.Second)
+	w.activeJobs.Delete(oldExecution)
 
 	if gotLeaseID != oldLease {
 		t.Fatalf("completion lease_id = %q, want immutable execution lease %q", gotLeaseID, oldLease)
 	}
-	got, ok := w.activeJobs.Load(newExecution.jobID)
-	if !ok || got != newExecution {
+	if _, ok := w.activeJobs.Load(newExecution); !ok {
 		t.Fatal("old execution cleanup deleted the replacement lease")
 	}
 }
@@ -228,7 +227,7 @@ func TestWorker_LeaseExpiredHeartbeatCancelsExactExecution(t *testing.T) {
 	events := make(chan Event, 1)
 	w.OnEvent(func(event Event) { events <- event })
 
-	if w.renewJobLease(aj) {
+	if renewed, goOn := w.renewJobLease(aj); renewed || goOn {
 		t.Fatal("lease-expired renewal should stop the renewal loop")
 	}
 	select {
@@ -282,7 +281,7 @@ func TestWorker_LeaseLossAfterHandlerReturnSkipsSettlementAndDuplicateEvents(t *
 	w := NewWorker(
 		resources.NewJobsResource(transport),
 		resources.NewWorkersResource(transport),
-		Options{QueueName: "q", Concurrency: 1, PollInterval: 20 * time.Millisecond, LeaseDuration: 2, HeartbeatFraction: 0.5},
+		Options{QueueName: "q", Concurrency: 1, PollInterval: 20 * time.Millisecond, LeaseDuration: 5, HeartbeatFraction: 0.2},
 	)
 	var eventMu sync.Mutex
 	var events []Event
@@ -400,7 +399,7 @@ func TestWorker_FailedEventWillRetry(t *testing.T) {
 				}
 			})
 
-			w.failJob(aj, errors.New("handler failed"), time.Second)
+			w.reportFailure(aj, errors.New("handler failed"), time.Second)
 			if got.WillRetry != tt.wantWillRetry {
 				t.Fatalf("WillRetry = %v, want %v", got.WillRetry, tt.wantWillRetry)
 			}
@@ -420,7 +419,7 @@ func TestWorker_SettlementEventsRequireBackendConfirmation(t *testing.T) {
 			operation:  "complete",
 			wantAbsent: EventJobCompleted,
 			settle: func(w *Worker, aj *activeJob) {
-				w.completeJob(aj, map[string]any{"ok": true}, time.Second)
+				w.reportCompletion(aj, map[string]any{"ok": true}, time.Second)
 			},
 		},
 		{
@@ -428,7 +427,7 @@ func TestWorker_SettlementEventsRequireBackendConfirmation(t *testing.T) {
 			operation:  "fail",
 			wantAbsent: EventJobFailed,
 			settle: func(w *Worker, aj *activeJob) {
-				w.failJob(aj, errors.New("handler failed"), time.Second)
+				w.reportFailure(aj, errors.New("handler failed"), time.Second)
 			},
 		},
 	}
@@ -440,6 +439,7 @@ func TestWorker_SettlementEventsRequireBackendConfirmation(t *testing.T) {
 				w.WriteHeader(http.StatusInternalServerError)
 				_, _ = w.Write([]byte(`{"code":"SETTLEMENT_FAILED","message":"try later"}`))
 			}))
+			w.ackPatience = 50 * time.Millisecond // the server never recovers here
 			defer closeServer()
 
 			leaseID := "lease-1"

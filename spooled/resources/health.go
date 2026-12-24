@@ -18,9 +18,19 @@ func NewHealthResource(transport *httpx.Transport) *HealthResource {
 
 // HealthResponse represents the health check response.
 type HealthResponse struct {
-	Status    string `json:"status"`
-	Database  bool   `json:"database"`
-	Cache     bool   `json:"cache"`
+	Status   string `json:"status"`
+	Database bool   `json:"database"`
+	Cache    bool   `json:"cache"`
+	// GRPC and Scheduler say whether these parts of the server run. Nil when the
+	// server does not report them. Two equal answers have the same pointers, so that
+	// HealthResponse can be compared with ==.
+	GRPC      *bool `json:"grpc,omitempty"`
+	Scheduler *bool `json:"scheduler,omitempty"`
+	// Version is the server version, when the server shows it.
+	Version string `json:"version,omitempty"`
+	// Timestamp is never sent.
+	//
+	// Deprecated: always empty.
 	Timestamp string `json:"timestamp,omitempty"`
 }
 
@@ -30,7 +40,21 @@ func (r *HealthResource) Get(ctx context.Context) (*HealthResponse, error) {
 	if err := r.base.Get(ctx, "/health", &result); err != nil {
 		return nil, err
 	}
+	result.GRPC, result.Scheduler = samePointer(result.GRPC), samePointer(result.Scheduler)
 	return &result, nil
+}
+
+var partRuns, partDown = true, false
+
+func samePointer(value *bool) *bool {
+	switch {
+	case value == nil:
+		return nil
+	case *value:
+		return &partRuns
+	default:
+		return &partDown
+	}
 }
 
 // Liveness checks if the service is alive. The API answers 200 with an empty

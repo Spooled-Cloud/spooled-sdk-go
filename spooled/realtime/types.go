@@ -2,6 +2,7 @@
 package realtime
 
 import (
+	"context"
 	"encoding/json"
 	"time"
 )
@@ -82,6 +83,16 @@ func normalizeEventType(raw EventType) EventType {
 		return mapped
 	}
 	return raw
+}
+
+// serverEventName is the name of an event in the server's `events` filter. The
+// server knows a status change as "job.status"; asked for this SDK's
+// "job.status_changed", it sent nothing at all.
+func serverEventName(name string) string {
+	if canonical := normalizeEventType(EventType(name)); canonical != EventJobStatusChanged {
+		return string(canonical)
+	}
+	return "job.status"
 }
 
 // Event represents a realtime event from the Spooled API.
@@ -165,6 +176,13 @@ func (e *JobEvent) UnmarshalJSON(data []byte) error {
 type QueueEvent struct {
 	QueueName string `json:"queue_name"`
 	Reason    string `json:"reason,omitempty"`
+	// Pending, Processing, Completed and Failed are the queue's job counts, sent
+	// with queue.stats. Failed includes dead-lettered jobs.
+	Pending    int64     `json:"pending,omitempty"`
+	Processing int64     `json:"processing,omitempty"`
+	Completed  int64     `json:"completed,omitempty"`
+	Failed     int64     `json:"failed,omitempty"`
+	Timestamp  time.Time `json:"timestamp,omitempty"`
 }
 
 // WorkerEvent contains data for worker-related events.
@@ -174,14 +192,22 @@ type WorkerEvent struct {
 	Hostname   string    `json:"hostname,omitempty"`
 	Version    string    `json:"version,omitempty"`
 	LastSeenAt time.Time `json:"last_seen_at,omitempty"`
+	// Status and CurrentJobID are sent with worker.heartbeat.
+	Status       string    `json:"status,omitempty"`
+	CurrentJobID string    `json:"current_job_id,omitempty"`
+	Timestamp    time.Time `json:"timestamp,omitempty"`
 }
 
-// SubscriptionFilter specifies which events to receive.
+// SubscriptionFilter specifies which events to receive. An event has to fit
+// every field that is set; one that does not carry a field you ask for (a worker
+// event has no job, a job event names no worker) does not fit. ping, error and
+// system.health events concern the connection and always pass.
 type SubscriptionFilter struct {
-	QueueName string   `json:"queue_name,omitempty"`
-	JobID     string   `json:"job_id,omitempty"`
-	WorkerID  string   `json:"worker_id,omitempty"`
-	Events    []string `json:"events,omitempty"`
+	QueueName string `json:"queue_name,omitempty"`
+	JobID     string `json:"job_id,omitempty"`
+	WorkerID  string `json:"worker_id,omitempty"`
+	// Events are event types, such as string(EventJobCompleted).
+	Events []string `json:"events,omitempty"`
 }
 
 // ConnectionOptions configures a realtime connection.
@@ -190,10 +216,17 @@ type ConnectionOptions struct {
 	BaseURL string
 	// WSURL is the WebSocket URL (e.g., "wss://api.spooled.cloud/api/v1/ws")
 	WSURL string
-	// Token is the JWT or API key for authentication
+	// Token is an access token (JWT). It wins over APIKey until the server
+	// refuses it.
 	Token string
 	// APIKey is the API key for authentication (alternative to Token)
 	APIKey string
+	// TokenSource returns the access token for the next connection attempt. It is
+	// asked every time instead of using Token, so that a reconnect days later does
+	// not come with an expired token. refused is the token the server refused last
+	// ("" when none was): return a renewed one then. An empty token means "use
+	// APIKey".
+	TokenSource func(ctx context.Context, refused string) (string, error)
 	// AutoReconnect is ignored: reconnecting is on unless DisableAutoReconnect is
 	// set. A zero ConnectionOptions used to mean "never reconnect", so a client
 	// built from Client.Realtime/RealtimeSSE went silent for good the first time
@@ -203,9 +236,15 @@ type ConnectionOptions struct {
 	AutoReconnect bool
 	// DisableAutoReconnect turns automatic reconnection off.
 	DisableAutoReconnect bool
-	// MaxReconnectAttempts is the maximum number of consecutive failed reconnect
-	// attempts before the client gives up (default: 10; negative = unlimited). The
-	// count restarts once a connection has stayed up for a while.
+	// RetryFirstConnect makes the client go on trying in the background when the
+	// first attempt of Connect has failed. Connect still returns that error. Call
+	// Disconnect when you give up: a client that is left alone connects as soon as
+	// the server is there.
+	RetryFirstConnect bool
+	// MaxReconnectAttempts is the maximum number of consecutive failed connection
+	// attempts before the client gives up. The default (0, or a negative value) is
+	// no limit: the client tries until Disconnect is called. The count restarts
+	// once a connection has stayed up for a while.
 	MaxReconnectAttempts int
 	// MaxMessageBytes is the largest event the client reads (default: 4 MiB). A
 	// job.completed event carries the job result, which can be large; an event
@@ -224,13 +263,12 @@ type ConnectionOptions struct {
 // DefaultConnectionOptions returns options with sensible defaults.
 func DefaultConnectionOptions() ConnectionOptions {
 	return ConnectionOptions{
-		BaseURL:              "https://api.spooled.cloud",
-		WSURL:                "wss://api.spooled.cloud/api/v1/ws",
-		AutoReconnect:        true,
-		MaxReconnectAttempts: 10,
-		ReconnectDelay:       1 * time.Second,
-		MaxReconnectDelay:    30 * time.Second,
-		MaxMessageBytes:      DefaultMaxMessageBytes,
+		BaseURL:           "https://api.spooled.cloud",
+		WSURL:             "wss://api.spooled.cloud/api/v1/ws",
+		AutoReconnect:     true,
+		ReconnectDelay:    1 * time.Second,
+		MaxReconnectDelay: 30 * time.Second,
+		MaxMessageBytes:   DefaultMaxMessageBytes,
 	}
 }
 
@@ -253,9 +291,6 @@ func (o *ConnectionOptions) applyDefaults() {
 	}
 	if o.MaxReconnectDelay == 0 {
 		o.MaxReconnectDelay = defaults.MaxReconnectDelay
-	}
-	if o.MaxReconnectAttempts == 0 {
-		o.MaxReconnectAttempts = defaults.MaxReconnectAttempts
 	}
 	if o.MaxMessageBytes <= 0 {
 		o.MaxMessageBytes = defaults.MaxMessageBytes
@@ -280,9 +315,10 @@ type StateChangeHandler func(state ConnectionState)
 
 // RealtimeClient is the interface for realtime connections.
 type RealtimeClient interface {
-	// Connect establishes the connection
+	// Connect establishes the connection and keeps it until Disconnect. When it
+	// returns an error, the client is disconnected.
 	Connect() error
-	// Disconnect closes the connection
+	// Disconnect closes the connection and stops reconnecting
 	Disconnect() error
 	// State returns the current connection state
 	State() ConnectionState

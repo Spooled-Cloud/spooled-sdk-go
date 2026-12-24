@@ -2,14 +2,14 @@ package spooled
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/spooled-cloud/spooled-sdk-go/internal/httpx"
-	"github.com/spooled-cloud/spooled-sdk-go/internal/version"
 	"github.com/spooled-cloud/spooled-sdk-go/spooled/grpc"
 	"github.com/spooled-cloud/spooled-sdk-go/spooled/realtime"
 	"github.com/spooled-cloud/spooled-sdk-go/spooled/resources"
@@ -20,11 +20,15 @@ import (
 type SpooledWorkerOptions struct {
 	// QueueName is the name of the queue to process jobs from.
 	QueueName string
-	// Concurrency is the maximum number of jobs to process concurrently (default: 5).
+	// Concurrency is the maximum number of jobs to process concurrently (1-100, default: 5).
 	Concurrency int
-	// PollInterval is how often to poll for new jobs (default: 1s).
+	// PollInterval is how often to poll for new jobs (default: 1s). At most
+	// Concurrency jobs are started per PollInterval, unless DrainBacklog is set.
 	PollInterval time.Duration
-	// LeaseDuration is the job lease duration in seconds (default: 30).
+	// DrainBacklog claims the next jobs of a backlog as soon as a slot is free. See
+	// worker.Options.DrainBacklog.
+	DrainBacklog bool
+	// LeaseDuration is the job lease duration in seconds (5-3600, default: 30).
 	LeaseDuration int
 	// Hostname is the worker hostname (default: auto-detected).
 	Hostname string
@@ -38,6 +42,16 @@ type SpooledWorkerOptions struct {
 	ShutdownTimeout time.Duration
 	// Metadata contains additional worker metadata.
 	Metadata map[string]string
+	// WorkerID is an optional stable worker id, see worker.Options.WorkerID. Leave
+	// it empty unless you have a reason: ids are global across all organizations.
+	WorkerID string
+	// OnEvent is called for every worker event: jobs claimed, completed and failed,
+	// and worker.EventWorkerError when a poll fails, for example because the key
+	// was revoked or the queue does not exist. See worker.EventHandler.
+	OnEvent worker.EventHandler
+	// Logger receives debug messages; Debug alone prints them to stdout.
+	Logger func(msg string, args ...any)
+	Debug  bool
 	// handler is the job handler function (internal)
 	handler func(context.Context, *resources.Job) (any, error)
 }
@@ -48,78 +62,58 @@ type SpooledWorker struct {
 	workers *resources.WorkersResource
 	opts    SpooledWorkerOptions
 
-	mu     sync.Mutex
-	worker *worker.Worker // set only once Start has succeeded
+	startMu  sync.Mutex // held through Start, so that a second Start waits for its result
+	mu       sync.Mutex
+	worker   *worker.Worker // the worker that is starting or running
+	stopping bool           // Stop was called for this worker
 }
 
 // Start starts the worker. It returns nil without doing anything if the worker
 // is already running. If registration fails it returns the error and leaves the
-// worker stopped, so calling Start again retries registration.
+// worker stopped, so calling Start again retries registration. After Stop, Start
+// registers the worker again.
 func (w *SpooledWorker) Start() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.startMu.Lock()
+	defer w.startMu.Unlock()
 
+	w.mu.Lock()
 	if w.worker != nil {
+		w.mu.Unlock()
 		return nil // Already started
 	}
-
-	// Set defaults
 	opts := w.opts
-	if opts.Concurrency == 0 {
-		opts.Concurrency = 5
-	}
-	if opts.PollInterval == 0 {
-		opts.PollInterval = time.Second
-	}
-	if opts.LeaseDuration == 0 {
-		opts.LeaseDuration = 30
-	}
-	if opts.Hostname == "" {
-		if hostname, err := os.Hostname(); err == nil {
-			opts.Hostname = hostname
-		} else {
-			opts.Hostname = "unknown"
-		}
-	}
-	if opts.WorkerType == "" {
-		opts.WorkerType = "go"
-	}
-	if opts.Version == "" {
-		opts.Version = version.Version
-	}
-	if opts.Metadata == nil {
-		opts.Metadata = make(map[string]string)
-	}
-
-	// Create low-level worker
-	workerOpts := worker.Options{
+	lowLevel := worker.NewWorker(w.jobs, w.workers, worker.Options{
 		QueueName:       opts.QueueName,
+		WorkerID:        opts.WorkerID,
 		Concurrency:     opts.Concurrency,
 		PollInterval:    opts.PollInterval,
+		DrainBacklog:    opts.DrainBacklog,
 		LeaseDuration:   opts.LeaseDuration,
 		Hostname:        opts.Hostname,
 		WorkerType:      opts.WorkerType,
 		Version:         opts.Version,
 		ShutdownTimeout: opts.ShutdownTimeout,
 		Metadata:        opts.Metadata,
+		Debug:           opts.Debug,
+		Logger:          opts.Logger,
+	})
+	if opts.OnEvent != nil {
+		lowLevel.OnEvent(opts.OnEvent)
 	}
-
-	lowLevel := worker.NewWorker(w.jobs, w.workers, workerOpts)
-
-	// Set handler if provided
-	if w.opts.handler != nil {
+	if opts.handler != nil {
 		lowLevel.Process(func(ctx *worker.JobContext) (map[string]any, error) {
-			// Convert to simple job struct for the handler. RawPayload, not
-			// Payload: Payload is a nil map for an array/string/number payload,
-			// and a nil map stored in an `any` is not equal to nil.
+			// RawPayload, not Payload: Payload is a nil map for an array/string/number
+			// payload, and a nil map stored in an `any` is not equal to nil.
 			job := &resources.Job{
-				ID:         ctx.JobID,
-				QueueName:  ctx.QueueName,
-				Payload:    ctx.RawPayload,
-				RetryCount: ctx.RetryCount,
-				MaxRetries: ctx.MaxRetries,
+				ID:             ctx.JobID,
+				QueueName:      ctx.QueueName,
+				Status:         resources.JobStatusProcessing,
+				Payload:        ctx.RawPayload,
+				RetryCount:     ctx.RetryCount,
+				MaxRetries:     ctx.MaxRetries,
+				TimeoutSeconds: ctx.TimeoutSeconds,
 			}
-			result, err := w.opts.handler(ctx.Context, job)
+			result, err := opts.handler(ctx.Context, job)
 			if resultMap, ok := result.(map[string]any); ok {
 				return resultMap, err
 			}
@@ -127,31 +121,65 @@ func (w *SpooledWorker) Start() error {
 			return map[string]any{"result": result}, err
 		})
 	}
+	w.worker, w.stopping = lowLevel, false // Stop can end it from here on
+	w.mu.Unlock()
 
-	// Only a worker that registered is kept: a failed Start must not look
-	// started, or the next Start call would return nil and nothing would poll.
-	if err := lowLevel.Start(context.Background()); err != nil {
-		return err
+	// A worker that did not start must not look started, or the next Start would
+	// return nil and nothing would poll.
+	err := lowLevel.Start(context.Background())
+	w.mu.Lock()
+	stopping := w.stopping
+	w.mu.Unlock()
+	if err == nil && stopping {
+		_ = lowLevel.Stop() // the first Stop may have come before the worker had begun
+		err = errors.New("the worker was stopped before it had started")
 	}
-	w.worker = lowLevel
-	return nil
+	if err != nil {
+		w.forget(lowLevel)
+	}
+	return err
 }
 
 // Stop gracefully stops the worker: it stops claiming jobs, waits up to
 // ShutdownTimeout for running handlers to finish and acknowledges them, then
-// deregisters. It blocks until that is done.
+// deregisters. It blocks until that is done. Start starts the worker again. A Start
+// that is under way is ended and returns an error.
 func (w *SpooledWorker) Stop() error {
 	w.mu.Lock()
 	lowLevel := w.worker
+	w.stopping = lowLevel != nil
 	w.mu.Unlock()
 
 	if lowLevel == nil {
 		return nil
 	}
-	return lowLevel.Stop()
+	err := lowLevel.Stop()
+	if lowLevel.State() == worker.StateStopped {
+		w.forget(lowLevel)
+		return err
+	}
+	// Start has this worker in hand and it had not begun yet, or it failed to
+	// register. Start sees stopping and ends it.
+	w.startMu.Lock()
+	defer w.startMu.Unlock()
+	return err
+}
+
+func (w *SpooledWorker) forget(lowLevel *worker.Worker) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.worker == lowLevel {
+		w.worker = nil
+	}
 }
 
 // Process registers a job handler function.
+//
+// The job holds what a claim returns: ID, QueueName, Status, Payload, RetryCount,
+// MaxRetries and TimeoutSeconds. The other fields, Priority among them, stay
+// empty; read them with Jobs().Get if you need them. A map the handler returns is
+// stored as the job result; any other value v, nil included, is stored as
+// {"result": v}.
 func (w *SpooledWorker) Process(handler func(context.Context, *resources.Job) (any, error)) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -284,7 +312,9 @@ func (c *Client) initResources() {
 	c.ingest = resources.NewIngestResource(c.transport)
 }
 
-// Close closes the client and releases any resources.
+// Close closes the gRPC connection that GRPC opened; GRPC returns
+// ErrClientClosed from then on. Workers and realtime clients have a life of their
+// own: end them with Stop and Disconnect.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -382,17 +412,30 @@ func (c *Client) Ingest() *resources.IngestResource {
 
 // GRPC returns the gRPC client for high-performance operations.
 //
-// Note: This method dials the gRPC server the first time it is called.
-// Callers should handle connection errors (e.g., local dev without gRPC running).
-// TLS is on for port 443 and off for other ports (so "localhost:50051" is
-// plaintext); use WithGRPCTLS or WithGRPCOptions to override that or to supply a
-// tls.Config. Client.Close closes the connection.
+// The connection is made in the background: an address that does not answer shows
+// as an error of the first call, not here. TLS is on for port 443, and on any
+// port when GRPCOptions.TLSConfig is set; WithGRPCTLS turns it on or off
+// explicitly. Without TLS the API key travels in clear text. Client.Close closes
+// the connection.
+//
+// The gRPC API accepts API keys only, so a client that has just an access token
+// gets an error. So does one with a base URL of its own and no gRPC address
+// (WithGRPCAddress, SPOOLED_GRPC_ADDRESS): its key would go to Spooled Cloud.
 func (c *Client) GRPC() (*grpc.Client, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if c.closed {
+		return nil, ErrClientClosed
+	}
 	if c.grpcClient != nil {
 		return c.grpcClient, nil
+	}
+	if c.cfg.GRPCAddress == "" {
+		return nil, fmt.Errorf("no gRPC address for the server at %s: set WithGRPCAddress or %s", c.cfg.BaseURL, EnvGRPCAddress)
+	}
+	if c.cfg.APIKey == "" && len(c.cfg.GRPC.DialOptions) == 0 {
+		return nil, errors.New("the gRPC API accepts API keys only, not access tokens: set WithAPIKey")
 	}
 
 	timeout := c.cfg.GRPC.Timeout
@@ -406,6 +449,7 @@ func (c *Client) GRPC() (*grpc.Client, error) {
 		TLSConfig:   c.cfg.GRPC.TLSConfig,
 		DialOptions: c.cfg.GRPC.DialOptions,
 		Timeout:     timeout,
+		CallTimeout: c.cfg.Timeout,
 	})
 	if err != nil {
 		return nil, err
@@ -426,20 +470,18 @@ func (c *Client) RealtimeSSE() *realtime.SSEClient {
 }
 
 func (c *Client) realtimeConnectionOptions() realtime.ConnectionOptions {
-	token, apiKey := c.realtimeAuth()
-	return realtime.ConnectionOptions{
+	opts := realtime.ConnectionOptions{
 		BaseURL: c.cfg.BaseURL,
 		WSURL:   normalizeRealtimeWSURL(c.cfg.WSURL),
-		Token:   token,
-		APIKey:  apiKey,
+		Token:   c.cfg.AccessToken,
+		APIKey:  c.cfg.APIKey,
 	}
-}
-
-func (c *Client) realtimeAuth() (token string, apiKey string) {
-	if c.cfg.AccessToken != "" {
-		return c.cfg.AccessToken, ""
+	if c.cfg.AccessToken != "" && c.cfg.AutoRefreshToken {
+		// The REST calls renew the token; a connection made days later needs the
+		// current one, not the one the client was created with.
+		opts.TokenSource = c.transport.AccessToken
 	}
-	return "", c.cfg.APIKey
+	return opts
 }
 
 func normalizeRealtimeWSURL(rawURL string) string {

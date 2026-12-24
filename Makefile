@@ -37,7 +37,7 @@ fmt:
 clean:
 	@echo "Cleaning..."
 	rm -f coverage.out coverage.html
-	rm -f main test-local
+	rm -f main test-local # left by a plain "go build" of an example or of scripts/test-local
 	go clean ./...
 
 # Generate protobuf files
@@ -45,13 +45,8 @@ generate-proto:
 	@echo "Generating protobuf files..."
 	./scripts/generate_grpc.sh
 
-# Generate OpenAPI types
-generate-openapi:
-	@echo "Generating OpenAPI types..."
-	./scripts/generate_openapi.sh
-
 # Generate all
-generate: generate-proto generate-openapi
+generate: generate-proto
 
 # Run integration tests (requires API_KEY)
 integration-test:
@@ -133,7 +128,7 @@ help:
 	@echo "  lint             Run linter"
 	@echo "  fmt              Format code"
 	@echo "  clean            Clean build artifacts"
-	@echo "  generate         Generate protobuf and OpenAPI types"
+	@echo "  generate         Generate protobuf files"
 	@echo "  integration-test Run integration tests (requires API_KEY)"
 	@echo "  examples         Build all examples"
 	@echo "  example-*        Run specific example (requires API_KEY)"

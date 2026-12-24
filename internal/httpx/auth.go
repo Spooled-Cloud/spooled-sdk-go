@@ -1,9 +1,12 @@
 package httpx
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -13,8 +16,7 @@ import (
 // TokenRefresher handles automatic token refresh.
 type TokenRefresher struct {
 	mu         sync.Mutex
-	refreshing bool
-	done       chan struct{}
+	inProgress *refresh // nil when no refresh is running
 
 	baseURL      string
 	apiKey       string
@@ -26,6 +28,12 @@ type TokenRefresher struct {
 	logger Logger
 }
 
+// refresh is one refresh in progress. err may be read once done is closed.
+type refresh struct {
+	done chan struct{}
+	err  error
+}
+
 // NewTokenRefresher creates a new token refresher.
 func NewTokenRefresher(baseURL, apiKey, refreshToken, accessToken string, logger Logger) *TokenRefresher {
 	return &TokenRefresher{
@@ -33,7 +41,7 @@ func NewTokenRefresher(baseURL, apiKey, refreshToken, accessToken string, logger
 		apiKey:       apiKey,
 		refreshToken: refreshToken,
 		accessToken:  accessToken,
-		client:       &http.Client{Timeout: 30 * time.Second},
+		client:       &http.Client{Timeout: 30 * time.Second, CheckRedirect: RefuseRedirect},
 		logger:       logger,
 	}
 }
@@ -46,6 +54,8 @@ func (tr *TokenRefresher) SetAccessToken(token string, expiresIn int) {
 	if expiresIn > 0 {
 		// Set expiry with some buffer (refresh 1 minute before actual expiry)
 		tr.expiresAt = time.Now().Add(time.Duration(expiresIn-60) * time.Second)
+	} else {
+		tr.expiresAt = time.Time{} // unknown; the old token's expiry says nothing about this one
 	}
 }
 
@@ -95,64 +105,69 @@ func (tr *TokenRefresher) RefreshIfNeeded(ctx context.Context) error {
 // Refresh performs a token refresh with single-flight coordination.
 // Only one goroutine will actually perform the refresh; others will wait for it.
 func (tr *TokenRefresher) Refresh(ctx context.Context) error {
-	return tr.refreshInternal(ctx, false)
+	return tr.refreshUnless(ctx, func() bool { return !tr.needsRefreshLocked() && tr.accessToken != "" })
 }
 
 // ForceRefresh performs a token refresh regardless of expiry status.
-// Used when receiving a 401 response.
 func (tr *TokenRefresher) ForceRefresh(ctx context.Context) error {
-	return tr.refreshInternal(ctx, true)
+	return tr.refreshUnless(ctx, func() bool { return false })
 }
 
-// refreshInternal performs the actual refresh with optional force flag.
-func (tr *TokenRefresher) refreshInternal(ctx context.Context, force bool) error {
-	tr.mu.Lock()
+// Renew replaces an access token the server refused. If it was replaced in the
+// meantime, there is nothing to do.
+func (tr *TokenRefresher) Renew(ctx context.Context, refused string) error {
+	return tr.refreshUnless(ctx, func() bool { return tr.accessToken != "" && tr.accessToken != refused })
+}
 
-	// If another goroutine is already refreshing, wait for it
-	if tr.refreshing {
-		done := tr.done
-		tr.mu.Unlock()
-
-		// Wait for refresh to complete
-		select {
-		case <-done:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-
-	// Check if token was already refreshed by another goroutine (unless forced)
-	if !force && !tr.needsRefreshLocked() && tr.accessToken != "" {
-		tr.mu.Unlock()
-		return nil
-	}
-
-	// Mark as refreshing and create done channel
-	tr.refreshing = true
-	tr.done = make(chan struct{})
-	refreshToken := tr.refreshToken
-	apiKey := tr.apiKey
-	tr.mu.Unlock()
-
-	// Perform refresh
-	var err error
-	defer func() {
+// refreshUnless refreshes the token unless fresh (called with the lock held)
+// says that there is no need to. Callers that arrive during a refresh wait for
+// it and share its result, the error included: one that was told nil after a
+// failed refresh repeated its request with the token that had just been refused.
+func (tr *TokenRefresher) refreshUnless(ctx context.Context, fresh func() bool) error {
+	for {
 		tr.mu.Lock()
-		tr.refreshing = false
-		close(tr.done)
+		if running := tr.inProgress; running != nil {
+			tr.mu.Unlock()
+			select {
+			case <-running.done:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			// The goroutine that refreshed may have been canceled. That is its
+			// caller's business, not ours.
+			if errors.Is(running.err, context.Canceled) || errors.Is(running.err, context.DeadlineExceeded) {
+				if ctx.Err() == nil {
+					continue
+				}
+			}
+			return running.err
+		}
+		if fresh() {
+			tr.mu.Unlock()
+			return nil
+		}
+		mine := &refresh{done: make(chan struct{})}
+		tr.inProgress = mine
+		refreshToken, apiKey := tr.refreshToken, tr.apiKey
 		tr.mu.Unlock()
-	}()
 
-	if refreshToken != "" {
-		err = tr.refreshWithToken(ctx, refreshToken)
-	} else if apiKey != "" {
-		err = tr.refreshWithAPIKey(ctx, apiKey)
-	} else {
-		return fmt.Errorf("no refresh token or API key available")
+		var err error
+		switch {
+		case refreshToken != "":
+			err = tr.refreshWithToken(ctx, refreshToken)
+		case apiKey != "":
+			err = tr.refreshWithAPIKey(ctx, apiKey)
+		default:
+			err = fmt.Errorf("no refresh token or API key available")
+		}
+
+		tr.mu.Lock()
+		mine.err = err
+		tr.inProgress = nil
+		tr.mu.Unlock()
+		close(mine.done)
+		return err
 	}
-
-	return err
 }
 
 // needsRefreshLocked returns true if the token needs refresh (must be called with lock held).
@@ -170,10 +185,13 @@ func (tr *TokenRefresher) needsRefreshLocked() bool {
 func (tr *TokenRefresher) refreshWithToken(ctx context.Context, refreshToken string) error {
 	tr.log("refreshing token using refresh_token")
 
-	body := fmt.Sprintf(`{"refresh_token":"%s"}`, refreshToken)
+	body, err := json.Marshal(map[string]string{"refresh_token": refreshToken})
+	if err != nil {
+		return fmt.Errorf("failed to encode refresh request: %w", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		tr.baseURL+"/api/v1/auth/refresh",
-		strings.NewReader(body))
+		bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("failed to create refresh request: %w", err)
 	}
@@ -191,7 +209,7 @@ func (tr *TokenRefresher) refreshWithToken(ctx context.Context, refreshToken str
 		if resp.StatusCode == http.StatusUnauthorized && tr.apiKey != "" {
 			return tr.refreshWithAPIKey(ctx, tr.apiKey)
 		}
-		return fmt.Errorf("refresh failed with status %d", resp.StatusCode)
+		return fmt.Errorf("refresh failed with status %d: %w", resp.StatusCode, answerError(resp))
 	}
 
 	var result struct {
@@ -212,10 +230,13 @@ func (tr *TokenRefresher) refreshWithToken(ctx context.Context, refreshToken str
 func (tr *TokenRefresher) refreshWithAPIKey(ctx context.Context, apiKey string) error {
 	tr.log("refreshing token using api_key (re-login)")
 
-	body := fmt.Sprintf(`{"api_key":"%s"}`, apiKey)
+	body, err := json.Marshal(map[string]string{"api_key": apiKey})
+	if err != nil {
+		return fmt.Errorf("failed to encode login request: %w", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		tr.baseURL+"/api/v1/auth/login",
-		strings.NewReader(body))
+		bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("failed to create login request: %w", err)
 	}
@@ -229,7 +250,7 @@ func (tr *TokenRefresher) refreshWithAPIKey(ctx context.Context, apiKey string) 
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("login failed with status %d", resp.StatusCode)
+		return fmt.Errorf("login failed with status %d: %w", resp.StatusCode, answerError(resp))
 	}
 
 	var result struct {
@@ -246,6 +267,11 @@ func (tr *TokenRefresher) refreshWithAPIKey(ctx context.Context, apiKey string) 
 	tr.log("re-login successful", "expires_in", result.ExpiresIn)
 
 	return nil
+}
+
+func answerError(resp *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	return ParseErrorFromResponse(resp.StatusCode, body, resp.Header)
 }
 
 // log logs a debug message.

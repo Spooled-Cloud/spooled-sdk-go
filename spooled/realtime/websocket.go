@@ -3,39 +3,47 @@ package realtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/spooled-cloud/spooled-sdk-go/internal/httpx"
+)
+
+const (
+	// commandTimeout bounds the sending of one command.
+	commandTimeout = 10 * time.Second
+	// closeGrace is how long Disconnect waits for the server's half of the closing
+	// handshake.
+	closeGrace = time.Second
 )
 
 // WebSocketClient implements RealtimeClient using WebSocket.
 type WebSocketClient struct {
-	opts              ConnectionOptions
-	conn              *websocket.Conn
-	state             ConnectionState
-	reconnectAttempts int
-	connectedAt       time.Time
-	reconnectTimer    *time.Timer
-	subscriptions     map[string]SubscriptionFilter
+	*core
+	httpClient *http.Client
 
 	// tokens caches the JWT exchanged from an API key so reconnects reuse it
-	// instead of logging in every time. Unused when a static token is set.
+	// instead of logging in every time. Unused when an access token is set.
 	tokens tokenCache
 
-	// Event handlers
-	eventHandlers       map[EventType][]JobEventHandler
-	queueEventHandlers  map[EventType][]QueueEventHandler
-	workerEventHandlers map[EventType][]WorkerEventHandler
-	allEventHandlers    []EventHandler
-	stateChangeHandlers []StateChangeHandler
+	// commandMu is held while the subscriptions and the connection's knowledge of
+	// them change together, so that no subscription falls between two connections.
+	// It is taken before core.mu.
+	commandMu sync.Mutex
+	link      *wsLink // the open connection; guarded by commandMu
 
-	mu     sync.RWMutex
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
+	// Guarded by core.mu.
+	subscriptions map[string]SubscriptionFilter
+	// filtered is true from the first Subscribe on: without a subscription left,
+	// nothing is delivered.
+	filtered bool
 }
 
 // NewWebSocketClient creates a new WebSocket realtime client.
@@ -45,125 +53,46 @@ func NewWebSocketClient(opts ConnectionOptions) *WebSocketClient {
 	}
 	opts.applyDefaults()
 
-	return &WebSocketClient{
-		opts:                opts,
-		state:               StateDisconnected,
-		subscriptions:       make(map[string]SubscriptionFilter),
-		eventHandlers:       make(map[EventType][]JobEventHandler),
-		queueEventHandlers:  make(map[EventType][]QueueEventHandler),
-		workerEventHandlers: make(map[EventType][]WorkerEventHandler),
+	c := &WebSocketClient{
+		core:          newCore(opts, "spooled-ws"),
+		httpClient:    &http.Client{CheckRedirect: httpx.RefuseRedirect},
+		subscriptions: make(map[string]SubscriptionFilter),
 	}
+	c.open = func(ctx context.Context) (link, error) {
+		ctx, cancel := context.WithTimeout(ctx, connectTimeout)
+		defer cancel()
+		return c.openAuthenticated(ctx, c.resolveToken, c.dial)
+	}
+	return c
 }
 
-// Connect establishes the WebSocket connection.
-func (c *WebSocketClient) Connect() error {
-	c.mu.Lock()
-	if c.state == StateConnected || c.state == StateConnecting {
-		c.mu.Unlock()
-		return nil
-	}
-	c.setState(StateConnecting)
-	c.mu.Unlock()
-
-	return c.doConnect()
-}
-
-func (c *WebSocketClient) doConnect() error {
-	c.mu.RLock()
-	wsURL := c.opts.WSURL
-	c.mu.RUnlock()
-
-	// Log the base URL without the token to avoid leaking credentials.
-	c.log("Connecting to WebSocket: %s", wsURL)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	// The /ws endpoint authenticates ONLY via a JWT in the ?token= query
-	// parameter. It does not read the Authorization header for the upgrade and
-	// never reads X-API-Key. An API-key client must first exchange its key for
-	// a JWT via POST /api/v1/auth/login.
-	token, err := c.resolveToken(ctx)
-	if err != nil {
-		c.mu.Lock()
-		c.setState(StateDisconnected)
-		c.mu.Unlock()
-		return fmt.Errorf("websocket authentication failed: %w", err)
-	}
-
-	dialURL, err := appendQueryParam(wsURL, "token", token)
-	if err != nil {
-		c.mu.Lock()
-		c.setState(StateDisconnected)
-		c.mu.Unlock()
-		return fmt.Errorf("invalid websocket url: %w", err)
-	}
-
-	conn, resp, err := websocket.Dial(ctx, dialURL, nil)
-	if err != nil {
-		// If the server rejected our JWT during the upgrade, drop it from the
-		// cache so the next attempt re-logs in rather than reusing a token the
-		// server will not accept. Other failures leave the cache intact so a
-		// transient outage does not trigger a fresh login on every retry.
-		if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
-			c.tokens.invalidate()
-		}
-		c.mu.Lock()
-		c.setState(StateDisconnected)
-		c.mu.Unlock()
-		return fmt.Errorf("websocket dial failed: %w", err)
-	}
-
-	// coder/websocket reads at most 32 KiB per message unless told otherwise, and
-	// a job.completed event carries the whole job result. An oversized message
-	// closes the connection, so raise the limit.
-	conn.SetReadLimit(int64(c.opts.MaxMessageBytes))
-
-	c.mu.Lock()
-	c.conn = conn
-	c.ctx, c.cancel = context.WithCancel(context.Background())
-	c.done = make(chan struct{})
-	c.connectedAt = time.Now()
-	c.setState(StateConnected)
-	c.mu.Unlock()
-
-	// Start message reader
-	go c.readLoop()
-
-	// Resubscribe to previous subscriptions
-	c.mu.RLock()
-	subs := make([]SubscriptionFilter, 0, len(c.subscriptions))
-	for _, sub := range c.subscriptions {
-		subs = append(subs, sub)
-	}
-	c.mu.RUnlock()
-
-	for _, sub := range subs {
-		if err := c.Subscribe(sub); err != nil {
-			c.log("Failed to resubscribe: %v", err)
-		}
-	}
-
-	return nil
-}
+// Connect opens the WebSocket and waits for the result of the first attempt.
+//
+// When it fails, Connect returns the error and the client is disconnected; call it
+// again, or set RetryFirstConnect. Once connected, the client keeps the connection
+// open until Disconnect is called: it reconnects after every drop, unless
+// DisableAutoReconnect is set. Only when the API refuses the credential for good does
+// it end by itself, with an EventError that says why. Calling Connect while the
+// client is reconnecting tries at once.
+//
+// The server begins to listen for events a moment after the connection is up and
+// then sends a ping (EventPing). An event before that is not delivered: wait for
+// the ping before you create a job whose events you must not miss.
+func (c *WebSocketClient) Connect() error { return c.connect(nil) }
 
 // resolveToken returns the JWT to place in the ?token= query parameter of the
-// WebSocket URL. If a JWT was configured directly it is used as-is; otherwise
-// the configured API key is exchanged for a fresh JWT via the login endpoint.
+// WebSocket URL: the access token if there is one, otherwise a JWT that the login
+// endpoint issues for the API key.
+//
+// The /ws endpoint authenticates ONLY via this parameter. It does not read the
+// Authorization header for the upgrade and never reads X-API-Key.
 func (c *WebSocketClient) resolveToken(ctx context.Context) (string, error) {
-	c.mu.RLock()
-	token := c.opts.Token
-	apiKey := c.opts.APIKey
-	baseURL := c.opts.BaseURL
-	c.mu.RUnlock()
-
-	// A statically configured access token is used verbatim; we never log in
-	// or cache in that case.
-	if token != "" {
-		return token, nil
+	token, err := c.accessToken(ctx)
+	if err != nil || token != "" {
+		return token, err
 	}
-	if apiKey == "" {
-		return "", fmt.Errorf("no authentication configured: set an access token or API key")
+	if c.opts.APIKey == "" {
+		return "", errors.New("no authentication configured: set an access token or API key")
 	}
 
 	// Reuse a cached JWT across reconnects; only hit the (rate-limited) login
@@ -171,185 +100,159 @@ func (c *WebSocketClient) resolveToken(ctx context.Context) (string, error) {
 	// server previously rejected it. The cache lock is held across the login so
 	// a reconnect storm coalesces into a single request instead of a 429 flood.
 	return c.tokens.getOrLogin(time.Now(), func() (string, error) {
-		return realtimeLogin(ctx, baseURL, apiKey)
+		return realtimeLogin(ctx, c.opts.BaseURL, c.opts.APIKey)
 	})
 }
 
-// Disconnect closes the WebSocket connection.
-func (c *WebSocketClient) Disconnect() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// dial opens the WebSocket once and installs the subscriptions on it.
+func (c *WebSocketClient) dial(ctx context.Context, token string) (link, error) {
+	// Log the base URL without the token to avoid leaking credentials.
+	c.log("Connecting to WebSocket: %s", c.opts.WSURL)
 
-	if c.state == StateDisconnected {
+	dialURL, err := appendQueryParam(c.opts.WSURL, "token", token)
+	if err != nil {
+		return nil, &permanentError{fmt.Errorf("invalid websocket url: %w", err)}
+	}
+
+	conn, resp, err := websocket.Dial(ctx, dialURL, &websocket.DialOptions{HTTPClient: c.httpClient})
+	if err != nil {
+		if resp != nil && resp.StatusCode != http.StatusSwitchingProtocols {
+			failure := newStatusError("websocket dial failed", resp)
+			// Drop a JWT the server rejected, so the next attempt logs in again.
+			// Other failures leave the cache alone: an outage must not cause a login
+			// on every retry.
+			if failure.unauthorized() {
+				c.tokens.invalidate()
+			}
+			return nil, failure
+		}
+		// A *url.Error repeats the URL, and this one carries the token.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
+		return nil, fmt.Errorf("websocket dial failed: %w", err)
+	}
+
+	// coder/websocket reads at most 32 KiB per message unless told otherwise, and
+	// a job.completed event carries the whole job result. An oversized message
+	// closes the connection, so raise the limit.
+	conn.SetReadLimit(int64(c.opts.MaxMessageBytes))
+
+	l := &wsLink{client: c, conn: conn, opened: time.Now()}
+	if err := c.installSubscriptions(ctx, l); err != nil {
+		_ = conn.CloseNow()
+		return nil, err
+	}
+	return l, nil
+}
+
+// Subscribe adds a filter: from the first Subscribe on, an event is delivered
+// when it matches at least one subscription. An empty filter matches every event.
+//
+// It may be called at any time. While the client is not connected the filter is
+// remembered and used by the next connection, and every reconnect installs it
+// again. The server sends no acknowledgement, so Subscribe does not wait for one.
+//
+// The server narrows the stream by QueueName and JobID. WorkerID and Events are
+// applied by the client, which also holds back events that the server sent before
+// it knew the filter.
+func (c *WebSocketClient) Subscribe(filter SubscriptionFilter) error {
+	filter.Events = append([]string(nil), filter.Events...)
+
+	c.commandMu.Lock()
+	defer c.commandMu.Unlock()
+
+	c.mu.Lock()
+	c.subscriptions[subscriptionKey(filter)] = filter
+	c.filtered = true
+	c.mu.Unlock()
+
+	l := c.link
+	switch {
+	case l == nil || l.wide:
+		return nil
+	case filter.onServer():
+		l.narrowed = true
+		ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+		defer cancel()
+		err := l.send(ctx, wsCommand{Cmd: "subscribe", Queue: filter.QueueName, JobID: filter.JobID})
+		if err != nil && c.opts.AutoReconnect {
+			c.log("Subscribing after the reconnect: %v", err)
+			return nil
+		}
+		return err
+	case l.narrowed:
+		// The server leaves out events this filter wants, and it has no command for
+		// "everything again": only a new connection has.
+		l.redial.Store(true)
+		_ = l.conn.CloseNow()
+	default:
+		l.wide = true
+	}
+	return nil
+}
+
+// Unsubscribe removes a filter that was given to Subscribe. When the last one is
+// removed, nothing is delivered until the next Subscribe; Subscribe with an empty
+// filter to receive every event again.
+func (c *WebSocketClient) Unsubscribe(filter SubscriptionFilter) error {
+	c.commandMu.Lock()
+	defer c.commandMu.Unlock()
+
+	// The server's unsubscribe takes a missing field as "any", so it would also
+	// remove narrower filters that are still wanted. Then the client alone holds
+	// the events back.
+	stillNeeded := false
+	c.mu.Lock()
+	delete(c.subscriptions, subscriptionKey(filter))
+	for _, other := range c.subscriptions {
+		if (filter.QueueName == "" || filter.QueueName == other.QueueName) &&
+			(filter.JobID == "" || filter.JobID == other.JobID) {
+			stillNeeded = true
+		}
+	}
+	c.mu.Unlock()
+
+	l := c.link
+	if l == nil || l.wide || stillNeeded || !filter.onServer() {
 		return nil
 	}
-
-	// Stop any pending reconnect so a scheduled AfterFunc cannot resurrect a
-	// connection the user explicitly closed.
-	if c.reconnectTimer != nil {
-		c.reconnectTimer.Stop()
-		c.reconnectTimer = nil
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	defer cancel()
+	err := l.send(ctx, wsCommand{Cmd: "unsubscribe", Queue: filter.QueueName, JobID: filter.JobID})
+	if err != nil && c.opts.AutoReconnect {
+		return nil // the next connection starts without the filter
 	}
-
-	if c.cancel != nil {
-		c.cancel()
-	}
-
-	if c.conn != nil {
-		err := c.conn.Close(websocket.StatusNormalClosure, "client disconnect")
-		c.conn = nil
-		c.setState(StateDisconnected)
-		return err
-	}
-
-	c.setState(StateDisconnected)
-	return nil
+	return err
 }
 
-// State returns the current connection state.
-func (c *WebSocketClient) State() ConnectionState {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.state
-}
-
-// Subscribe registers a subscription filter with the server.
-//
-// The server applies the queue/job filters supplied at connection time and
-// treats the subscribe command as advisory; it sends NO acknowledgement. Prior
-// versions sent {"type":"subscribe",...} and then blocked up to 10s waiting for
-// a "subscribed" reply that never arrived (stalling every reconnect resubscribe).
-// Subscribe is now fire-and-forget: it writes {"cmd":"subscribe","queue","job_id"}
-// and records the filter for replay on reconnect, without waiting on a reply.
-func (c *WebSocketClient) Subscribe(filter SubscriptionFilter) error {
-	cmd := wsCommand{
-		Cmd:   "subscribe",
-		Queue: filter.QueueName,
-		JobID: filter.JobID,
-	}
-
-	if err := c.sendCommand(cmd); err != nil {
-		return err
-	}
-
-	// Record the subscription so it can be replayed after a reconnect.
-	key := subscriptionKey(filter)
-	c.mu.Lock()
-	c.subscriptions[key] = filter
-	c.mu.Unlock()
-	return nil
-}
-
-// Unsubscribe removes a subscription.
-//
-// Like Subscribe, this is fire-and-forget: the server sends no acknowledgement,
-// so it writes {"cmd":"unsubscribe","queue","job_id"} and drops the stored
-// filter without blocking on a reply.
-func (c *WebSocketClient) Unsubscribe(filter SubscriptionFilter) error {
-	cmd := wsCommand{
-		Cmd:   "unsubscribe",
-		Queue: filter.QueueName,
-		JobID: filter.JobID,
-	}
-
-	if err := c.sendCommand(cmd); err != nil {
-		return err
-	}
-
-	// Remove the stored subscription.
-	key := subscriptionKey(filter)
-	c.mu.Lock()
-	delete(c.subscriptions, key)
-	c.mu.Unlock()
-	return nil
-}
-
-// sendCommand marshals and writes a client command to the WebSocket. It does
-// not wait for a reply because the server does not acknowledge commands.
-func (c *WebSocketClient) sendCommand(cmd wsCommand) error {
-	data, err := json.Marshal(cmd)
-	if err != nil {
-		return fmt.Errorf("failed to marshal %s command: %w", cmd.Cmd, err)
-	}
+// installSubscriptions tells a new connection what to send and makes it the one
+// that Subscribe and Unsubscribe talk to.
+func (c *WebSocketClient) installSubscriptions(ctx context.Context, l *wsLink) error {
+	c.commandMu.Lock()
+	defer c.commandMu.Unlock()
 
 	c.mu.RLock()
-	conn := c.conn
-	ctx := c.ctx
+	filters := make([]SubscriptionFilter, 0, len(c.subscriptions))
+	for _, filter := range c.subscriptions {
+		filters = append(filters, filter)
+		if !filter.onServer() {
+			l.wide = true
+		}
+	}
 	c.mu.RUnlock()
 
-	if conn == nil {
-		return fmt.Errorf("not connected")
+	if !l.wide {
+		for _, filter := range filters {
+			if err := l.send(ctx, wsCommand{Cmd: "subscribe", Queue: filter.QueueName, JobID: filter.JobID}); err != nil {
+				return err
+			}
+			l.narrowed = true
+		}
 	}
-
-	if err := conn.Write(ctx, websocket.MessageText, data); err != nil {
-		return fmt.Errorf("failed to send %s command: %w", cmd.Cmd, err)
-	}
+	c.link = l
 	return nil
-}
-
-// OnEvent registers a handler for all events.
-func (c *WebSocketClient) OnEvent(handler EventHandler) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.allEventHandlers = append(c.allEventHandlers, handler)
-}
-
-// OnJobEvent registers a handler for job events.
-func (c *WebSocketClient) OnJobEvent(eventType EventType, handler JobEventHandler) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.eventHandlers[eventType] = append(c.eventHandlers[eventType], handler)
-}
-
-// OnQueueEvent registers a handler for queue events.
-func (c *WebSocketClient) OnQueueEvent(eventType EventType, handler QueueEventHandler) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.queueEventHandlers[eventType] = append(c.queueEventHandlers[eventType], handler)
-}
-
-// OnWorkerEvent registers a handler for worker events.
-func (c *WebSocketClient) OnWorkerEvent(eventType EventType, handler WorkerEventHandler) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.workerEventHandlers[eventType] = append(c.workerEventHandlers[eventType], handler)
-}
-
-// OnStateChange registers a handler for state changes.
-func (c *WebSocketClient) OnStateChange(handler StateChangeHandler) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.stateChangeHandlers = append(c.stateChangeHandlers, handler)
-}
-
-func (c *WebSocketClient) readLoop() {
-	defer func() {
-		c.mu.Lock()
-		if c.done != nil {
-			close(c.done)
-		}
-		c.mu.Unlock()
-	}()
-
-	for {
-		c.mu.RLock()
-		conn := c.conn
-		ctx := c.ctx
-		c.mu.RUnlock()
-
-		if conn == nil {
-			return
-		}
-
-		_, data, err := conn.Read(ctx)
-		if err != nil {
-			c.log("WebSocket read error: %v", err)
-			c.handleDisconnect()
-			return
-		}
-
-		c.handleMessage(data)
-	}
 }
 
 func (c *WebSocketClient) handleMessage(data []byte) {
@@ -368,197 +271,132 @@ func (c *WebSocketClient) handleMessage(data []byte) {
 	// SDK's canonical dotted EventType before dispatching typed handlers.
 	event.Type = normalizeEventType(event.Type)
 
-	c.dispatchEvent(&event)
+	if c.wants(&event) {
+		c.dispatchEvent(&event)
+	}
 }
 
-func (c *WebSocketClient) dispatchEvent(event *Event) {
+// wants applies the subscriptions on the client as well. The server sends
+// everything until it has read the first subscribe command, some servers also after
+// the last filter was removed, and none of them knows the WorkerID and Events
+// filters.
+func (c *WebSocketClient) wants(event *Event) bool {
 	c.mu.RLock()
-	allHandlers := c.allEventHandlers
-	jobHandlers := c.eventHandlers[event.Type]
-	queueHandlers := c.queueEventHandlers[event.Type]
-	workerHandlers := c.workerEventHandlers[event.Type]
-	c.mu.RUnlock()
-
-	// Call all-event handlers
-	for _, handler := range allHandlers {
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					c.log("Event handler panic: %v", r)
-				}
-			}()
-			handler(event)
-		}()
+	defer c.mu.RUnlock()
+	if !c.filtered || concernsConnection(event.Type) {
+		return true
 	}
-
-	// Parse and dispatch typed events
-	switch {
-	case isJobEvent(event.Type):
-		var jobEvent JobEvent
-		if err := json.Unmarshal(event.Data, &jobEvent); err == nil {
-			for _, handler := range jobHandlers {
-				func() {
-					defer func() {
-						if r := recover(); r != nil {
-							c.log("Job event handler panic: %v", r)
-						}
-					}()
-					handler(&jobEvent)
-				}()
-			}
-		}
-	case isQueueEvent(event.Type):
-		var queueEvent QueueEvent
-		if err := json.Unmarshal(event.Data, &queueEvent); err == nil {
-			for _, handler := range queueHandlers {
-				func() {
-					defer func() {
-						if r := recover(); r != nil {
-							c.log("Queue event handler panic: %v", r)
-						}
-					}()
-					handler(&queueEvent)
-				}()
-			}
-		}
-	case isWorkerEvent(event.Type):
-		var workerEvent WorkerEvent
-		if err := json.Unmarshal(event.Data, &workerEvent); err == nil {
-			for _, handler := range workerHandlers {
-				func() {
-					defer func() {
-						if r := recover(); r != nil {
-							c.log("Worker event handler panic: %v", r)
-						}
-					}()
-					handler(&workerEvent)
-				}()
-			}
+	for _, filter := range c.subscriptions {
+		if filter.matches(event) {
+			return true
 		}
 	}
+	return false
 }
 
-func (c *WebSocketClient) handleDisconnect() {
-	c.mu.Lock()
-	if c.state == StateDisconnected {
-		c.mu.Unlock()
-		return
-	}
+// wsLink is one open WebSocket.
+type wsLink struct {
+	client *WebSocketClient
+	conn   *websocket.Conn
+	redial atomic.Bool
+	silent atomic.Bool // see watch
+	// waiting is since when serve has been waiting for a message, in nanoseconds
+	// after opened, and 0 while a handler has the last one.
+	waiting atomic.Int64
+	opened  time.Time
 
-	c.conn = nil
-	if !c.opts.AutoReconnect {
-		c.setState(StateDisconnected)
-		c.mu.Unlock()
-		return
-	}
-
-	// A connection that stayed up is not part of a failure streak (see SSEClient).
-	if !c.connectedAt.IsZero() && time.Since(c.connectedAt) >= stableConnection {
-		c.reconnectAttempts = 0
-	}
-	c.connectedAt = time.Time{}
-
-	c.reconnectAttempts++
-	if c.opts.MaxReconnectAttempts > 0 && c.reconnectAttempts > c.opts.MaxReconnectAttempts {
-		c.setState(StateDisconnected)
-		c.mu.Unlock()
-		c.log("Max reconnect attempts reached")
-		return
-	}
-
-	attempt := c.reconnectAttempts
-	c.setState(StateReconnecting)
-	c.mu.Unlock()
-
-	// Calculate backoff delay (clamped so it can never overflow to zero).
-	delay := reconnectBackoff(c.opts.ReconnectDelay, c.opts.MaxReconnectDelay, attempt)
-
-	c.log("Reconnecting in %v (attempt %d)", delay, attempt)
-
-	timer := time.AfterFunc(delay, func() {
-		// Bail out if the user disconnected while the timer was pending.
-		c.mu.RLock()
-		state := c.state
-		c.mu.RUnlock()
-		if state == StateDisconnected {
-			return
-		}
-		if err := c.doConnect(); err != nil {
-			c.log("Reconnect failed: %v", err)
-			c.handleDisconnect()
-		}
-	})
-
-	// Store the timer so Disconnect() can cancel a pending reconnect.
-	c.mu.Lock()
-	if c.state == StateDisconnected {
-		// A Disconnect() raced in between; cancel immediately.
-		timer.Stop()
-	} else {
-		c.reconnectTimer = timer
-	}
-	c.mu.Unlock()
+	// Guarded by client.commandMu. narrowed: the server has filters of ours. wide:
+	// a filter the server cannot apply is in use, so it must go on sending
+	// everything.
+	narrowed bool
+	wide     bool
 }
 
-func (c *WebSocketClient) setState(state ConnectionState) {
-	if c.state == state {
-		return
+func (l *wsLink) send(ctx context.Context, cmd wsCommand) error {
+	data, err := json.Marshal(cmd)
+	if err != nil {
+		return fmt.Errorf("failed to marshal %s command: %w", cmd.Cmd, err)
 	}
-	c.state = state
+	if err := l.conn.Write(ctx, websocket.MessageText, data); err != nil {
+		return fmt.Errorf("failed to send %s command: %w", cmd.Cmd, err)
+	}
+	return nil
+}
 
-	// Make a copy of handlers to call outside the lock
-	handlers := make([]StateChangeHandler, len(c.stateChangeHandlers))
-	copy(handlers, c.stateChangeHandlers)
-
-	// Call handlers outside the lock (we're already holding it)
+// serve reads the socket until it ends, or says goodbye when ctx is done.
+func (l *wsLink) serve(ctx context.Context) error {
+	c := l.client
+	readCtx, stopReading := context.WithCancel(context.Background())
+	readEnded := make(chan struct{})
+	closed := make(chan struct{})
+	watched := make(chan struct{})
+	go func() { defer close(watched); l.watch(readEnded) }()
 	go func() {
-		for _, handler := range handlers {
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						c.log("State change handler panic: %v", r)
-					}
-				}()
-				handler(state)
-			}()
+		defer close(closed)
+		select {
+		case <-readEnded:
+			_ = l.conn.CloseNow()
+		case <-ctx.Done():
+			grace := time.AfterFunc(closeGrace, stopReading)
+			_ = l.conn.Close(websocket.StatusNormalClosure, "client disconnect")
+			grace.Stop()
 		}
 	}()
-}
+	defer func() {
+		close(readEnded)
+		<-closed
+		<-watched // the closed connection ends a ping
+		stopReading()
+		c.commandMu.Lock()
+		if c.link == l {
+			c.link = nil
+		}
+		c.commandMu.Unlock()
+	}()
 
-func (c *WebSocketClient) log(format string, args ...any) {
-	if c.opts.Logger != nil {
-		c.opts.Logger(format, args...)
-	} else if c.opts.Debug {
-		fmt.Printf("[spooled-ws] "+format+"\n", args...)
+	for {
+		l.waiting.Store(max(1, int64(time.Since(l.opened))))
+		_, data, err := l.conn.Read(readCtx)
+		l.waiting.Store(0)
+		switch {
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case l.redial.Load():
+			return errRedial
+		case l.silent.Load():
+			return errSilent
+		case err != nil:
+			return fmt.Errorf("websocket read failed: %w", err)
+		}
+		c.deliver(ctx, func() { c.handleMessage(data) })
 	}
 }
 
-func subscriptionKey(filter SubscriptionFilter) string {
-	return fmt.Sprintf("%s:%s:%s", filter.QueueName, filter.JobID, filter.WorkerID)
-}
-
-func isJobEvent(t EventType) bool {
-	switch t {
-	case EventJobStatusChanged, EventJobCreated, EventJobStarted, EventJobCompleted,
-		EventJobFailed, EventJobRetrying, EventJobProgress:
-		return true
+// watch closes the connection when the other end is gone without a word: a server
+// that lost its network, or a proxy that forgot the connection. Otherwise the
+// client would wait for events for ever and call itself connected. Any WebSocket
+// server answers a ping, and the answer is read while serve waits for a message.
+func (l *wsLink) watch(readEnded <-chan struct{}) {
+	c := l.client
+	ticker := time.NewTicker(c.idle / 3)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-readEnded:
+			return
+		case <-ticker.C:
+		}
+		since := l.waiting.Load()
+		if since == 0 || time.Since(l.opened)-time.Duration(since) < c.idle {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), c.answerWait)
+		err := l.conn.Ping(ctx)
+		cancel()
+		if err != nil && l.waiting.Load() == since { // no message has come either
+			l.silent.Store(true)
+			_ = l.conn.CloseNow()
+			return
+		}
 	}
-	return false
-}
-
-func isQueueEvent(t EventType) bool {
-	switch t {
-	case EventQueueStats, EventQueuePaused, EventQueueResumed:
-		return true
-	}
-	return false
-}
-
-func isWorkerEvent(t EventType) bool {
-	switch t {
-	case EventWorkerHeartbeat, EventWorkerRegistered, EventWorkerDeregistered,
-		EventWorkerJoined, EventWorkerLeft, EventWorkerActive, EventWorkerInactive:
-		return true
-	}
-	return false
 }

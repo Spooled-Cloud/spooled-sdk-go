@@ -158,8 +158,8 @@ func TestClientRealtimeOptionsPreferAccessToken(t *testing.T) {
 	if opts.Token != "jwt-access-token" {
 		t.Errorf("Token = %q, want access token", opts.Token)
 	}
-	if opts.APIKey != "" {
-		t.Errorf("APIKey = %q, want empty when access token is present", opts.APIKey)
+	if opts.APIKey != "sp_test_000000000000000000000000000000" || opts.TokenSource == nil {
+		t.Errorf("APIKey = %q, token source = %v; want the key to fall back to and the renewed token", opts.APIKey, opts.TokenSource != nil)
 	}
 }
 

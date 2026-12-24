@@ -4,165 +4,106 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/spooled-cloud/spooled-sdk-go/internal/httpx"
 )
 
 // SSEClient implements RealtimeClient using Server-Sent Events.
 // Note: SSE is unidirectional - subscriptions must be set at connection time.
 type SSEClient struct {
-	opts              ConnectionOptions
-	resp              *http.Response
-	state             ConnectionState
-	reconnectAttempts int
-	connectedAt       time.Time
-	reconnectTimer    *time.Timer
-	filter            *SubscriptionFilter
-	httpClient        *http.Client
+	*core
+	httpClient *http.Client
 
-	// Event handlers
-	eventHandlers       map[EventType][]JobEventHandler
-	queueEventHandlers  map[EventType][]QueueEventHandler
-	workerEventHandlers map[EventType][]WorkerEventHandler
-	allEventHandlers    []EventHandler
-	stateChangeHandlers []StateChangeHandler
-
-	mu     sync.RWMutex
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
+	// What to listen to; guarded by core.mu.
+	path   string // the stream's path under BaseURL
+	jobID  string // set for the stream of one job
+	filter *SubscriptionFilter
 }
+
+const eventsPath = "/api/v1/events"
 
 // NewSSEClient creates a new SSE realtime client.
 func NewSSEClient(opts ConnectionOptions) *SSEClient {
 	opts.applyDefaults()
 
-	return &SSEClient{
-		opts:                opts,
-		state:               StateDisconnected,
-		httpClient:          &http.Client{Timeout: 0}, // No timeout for SSE
-		eventHandlers:       make(map[EventType][]JobEventHandler),
-		queueEventHandlers:  make(map[EventType][]QueueEventHandler),
-		workerEventHandlers: make(map[EventType][]WorkerEventHandler),
+	c := &SSEClient{
+		core:       newCore(opts, "spooled-sse"),
+		path:       eventsPath,
+		httpClient: &http.Client{CheckRedirect: httpx.RefuseRedirect}, // no timeout: a stream stays open
 	}
+	c.open = func(ctx context.Context) (link, error) {
+		return c.openAuthenticated(ctx, c.credential, c.dial)
+	}
+	return c
 }
 
-// Connect establishes the SSE connection.
-// For SSE, subscriptions must be provided at connect time via ConnectWithFilter.
+// Connect opens the event stream and waits for the result of the first attempt.
+//
+// When it fails, Connect returns the error and the client is disconnected; call it
+// again, or set RetryFirstConnect. Once connected, the client keeps the stream open
+// until Disconnect is called: it reconnects after every drop, unless
+// DisableAutoReconnect is set. Only when the API refuses the credential or the
+// request for good does it end by itself, with an EventError that says why. Calling
+// Connect while the client is reconnecting tries at once.
+//
+// Connect asks for every event; use ConnectWithFilter to receive only some. On a
+// client that is already connecting, connected or reconnecting it keeps the
+// current filter.
 func (c *SSEClient) Connect() error {
-	return c.ConnectWithFilter(nil)
+	return c.connect(func(active bool) {
+		if !active {
+			c.path, c.jobID, c.filter = eventsPath, "", nil
+		}
+	})
 }
 
-// ConnectWithFilter establishes the SSE connection with a subscription filter.
+// ConnectWithFilter is Connect with a filter. To change the filter of a
+// connected client, call Disconnect first.
+//
+// QueueName, JobID and Events are applied by the server. WorkerID is applied by
+// the client: only events that name this worker are delivered.
 func (c *SSEClient) ConnectWithFilter(filter *SubscriptionFilter) error {
-	c.mu.Lock()
-	if c.state == StateConnected || c.state == StateConnecting {
-		c.mu.Unlock()
-		return nil
+	if filter != nil {
+		copied := *filter
+		copied.Events = append([]string(nil), filter.Events...)
+		filter = &copied
 	}
-	c.filter = filter
-	c.setState(StateConnecting)
-	c.mu.Unlock()
-
-	return c.doConnect()
+	return c.connect(func(bool) {
+		c.path, c.jobID, c.filter = eventsPath, "", filter
+	})
 }
 
-func (c *SSEClient) doConnect() error {
-	sseURL := c.buildSSEURL()
-	c.log("Connecting to SSE: %s", sseURL)
-
-	c.mu.Lock()
-	c.ctx, c.cancel = context.WithCancel(context.Background())
-	ctx := c.ctx
-	c.mu.Unlock()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sseURL, nil)
+// ConnectToJob follows one job (GET /events/jobs/{id}): a job.status_changed
+// event with the current status first, then one for every change. The client
+// disconnects by itself when the job has reached its final status. A job that
+// does not exist is an error.
+func (c *SSEClient) ConnectToJob(jobID string) error {
+	segment, err := httpx.IDSegment("job id", jobID)
 	if err != nil {
-		c.mu.Lock()
-		c.setState(StateDisconnected)
-		c.mu.Unlock()
-		return fmt.Errorf("failed to create SSE request: %w", err)
+		return err
 	}
+	return c.connect(func(bool) {
+		c.path, c.jobID, c.filter = eventsPath+"/jobs/"+segment, jobID, nil
+	})
+}
 
-	// The SSE data plane authenticates via a Bearer token - a JWT or the raw API
-	// key - and does NOT read X-API-Key. Always use the header: the legacy
-	// ?api_key= query form put the long-lived key into proxy and CDN access logs
-	// and tracing spans.
-	if credential := c.credential(); credential != "" {
-		req.Header.Set("Authorization", "Bearer "+credential)
-	}
-
-	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("Cache-Control", "no-cache")
-	req.Header.Set("Connection", "keep-alive")
-
-	resp, err := c.httpClient.Do(req)
+// ConnectToQueue follows the job counts of one queue (GET /events/queues/{name}):
+// a queue.stats event every few seconds, see QueueEvent.
+func (c *SSEClient) ConnectToQueue(queueName string) error {
+	segment, err := httpx.NameSegment("queue name", queueName)
 	if err != nil {
-		c.mu.Lock()
-		c.setState(StateDisconnected)
-		c.mu.Unlock()
-		return fmt.Errorf("SSE connection failed: %w", err)
+		return err
 	}
-
-	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
-		c.mu.Lock()
-		c.setState(StateDisconnected)
-		c.mu.Unlock()
-		return fmt.Errorf("SSE connection failed with status: %d", resp.StatusCode)
-	}
-
-	c.mu.Lock()
-	c.resp = resp
-	c.done = make(chan struct{})
-	c.connectedAt = time.Now()
-	c.setState(StateConnected)
-	c.mu.Unlock()
-
-	// Start event reader
-	go c.readLoop()
-
-	return nil
-}
-
-// Disconnect closes the SSE connection.
-func (c *SSEClient) Disconnect() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.state == StateDisconnected {
-		return nil
-	}
-
-	// Stop any pending reconnect so a scheduled AfterFunc cannot resurrect a
-	// connection the user explicitly closed.
-	if c.reconnectTimer != nil {
-		c.reconnectTimer.Stop()
-		c.reconnectTimer = nil
-	}
-
-	if c.cancel != nil {
-		c.cancel()
-	}
-
-	if c.resp != nil {
-		c.resp.Body.Close()
-		c.resp = nil
-	}
-
-	c.setState(StateDisconnected)
-	return nil
-}
-
-// State returns the current connection state.
-func (c *SSEClient) State() ConnectionState {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.state
+	return c.connect(func(bool) {
+		c.path, c.jobID, c.filter = eventsPath+"/queues/"+segment, "", nil
+	})
 }
 
 // Subscribe is not supported for SSE - use ConnectWithFilter instead.
@@ -175,62 +116,125 @@ func (c *SSEClient) Unsubscribe(filter SubscriptionFilter) error {
 	return fmt.Errorf("SSE does not support runtime unsubscriptions; reconnect with a new filter")
 }
 
-// OnEvent registers a handler for all events.
-func (c *SSEClient) OnEvent(handler EventHandler) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.allEventHandlers = append(c.allEventHandlers, handler)
-}
-
-// OnJobEvent registers a handler for job events.
-func (c *SSEClient) OnJobEvent(eventType EventType, handler JobEventHandler) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.eventHandlers[eventType] = append(c.eventHandlers[eventType], handler)
-}
-
-// OnQueueEvent registers a handler for queue events.
-func (c *SSEClient) OnQueueEvent(eventType EventType, handler QueueEventHandler) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.queueEventHandlers[eventType] = append(c.queueEventHandlers[eventType], handler)
-}
-
-// OnWorkerEvent registers a handler for worker events.
-func (c *SSEClient) OnWorkerEvent(eventType EventType, handler WorkerEventHandler) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.workerEventHandlers[eventType] = append(c.workerEventHandlers[eventType], handler)
-}
-
-// OnStateChange registers a handler for state changes.
-func (c *SSEClient) OnStateChange(handler StateChangeHandler) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.stateChangeHandlers = append(c.stateChangeHandlers, handler)
-}
-
-func (c *SSEClient) readLoop() {
-	defer func() {
-		c.mu.Lock()
-		if c.done != nil {
-			close(c.done)
-		}
-		c.mu.Unlock()
-	}()
-
-	c.mu.RLock()
-	resp := c.resp
-	c.mu.RUnlock()
-
-	if resp == nil {
-		return
+// credential is the bearer credential for the stream: the access token if there
+// is one, otherwise the API key.
+func (c *SSEClient) credential(ctx context.Context) (string, error) {
+	token, err := c.accessToken(ctx)
+	if err != nil || token != "" {
+		return token, err
 	}
+	return c.opts.APIKey, nil
+}
+
+// dial opens the stream once.
+func (c *SSEClient) dial(ctx context.Context, credential string) (link, error) {
+	c.mu.RLock()
+	jobID := c.jobID
+	c.mu.RUnlock()
+	sseURL := c.buildSSEURL()
+	c.log("Connecting to SSE: %s", sseURL)
+
+	// The stream may stay open for as long as it likes, but the server has to
+	// begin its answer in time.
+	streamCtx, cancel := context.WithCancel(ctx)
+	late := time.AfterFunc(connectTimeout, cancel)
+
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, sseURL, nil)
+	if err != nil {
+		late.Stop()
+		cancel()
+		return nil, &permanentError{fmt.Errorf("failed to create SSE request: %w", err)}
+	}
+
+	// The SSE data plane authenticates via a Bearer token - a JWT or the raw API
+	// key - and does NOT read X-API-Key. Always use the header: the legacy
+	// ?api_key= query form put the long-lived key into proxy and CDN access logs
+	// and tracing spans.
+	if credential != "" {
+		req.Header.Set("Authorization", "Bearer "+credential)
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Cache-Control", "no-cache")
+	req.Header.Set("Connection", "keep-alive")
+
+	resp, err := c.httpClient.Do(req)
+	inTime := late.Stop()
+	if err != nil {
+		cancel()
+		if !inTime && ctx.Err() == nil {
+			return nil, fmt.Errorf("SSE connection failed: no answer within %v", connectTimeout)
+		}
+		return nil, fmt.Errorf("SSE connection failed: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		defer cancel()
+		defer resp.Body.Close()
+		bodyLate := time.AfterFunc(connectTimeout, cancel)
+		defer bodyLate.Stop()
+		failure := newStatusError("SSE connection failed", resp)
+		// The same request would be refused again, however long the client waits.
+		if failure.fromAPI && (failure.status == http.StatusBadRequest || jobID != "" && failure.status == http.StatusNotFound) {
+			return nil, &permanentError{failure}
+		}
+		return nil, failure
+	}
+	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") {
+		_ = resp.Body.Close()
+		cancel()
+		return nil, errors.New("SSE connection failed: the server sent a web page instead of an event stream")
+	}
+	return &sseLink{client: c, body: resp.Body, cancel: cancel, jobID: jobID}, nil
+}
+
+func (c *SSEClient) buildSSEURL() string {
+	c.mu.RLock()
+	filter := c.filter
+	path := c.path
+	c.mu.RUnlock()
+	sseURL := strings.TrimSuffix(c.opts.BaseURL, "/") + path
+
+	// The credential travels in the Authorization header only, never the URL.
+	params := url.Values{}
+	if filter != nil {
+		if filter.QueueName != "" {
+			params.Set("queue", filter.QueueName)
+		}
+		if filter.JobID != "" {
+			params.Set("job_id", filter.JobID)
+		}
+		if len(filter.Events) > 0 {
+			names := make([]string, len(filter.Events))
+			for i, name := range filter.Events {
+				names[i] = serverEventName(name)
+			}
+			params.Set("events", strings.Join(names, ","))
+		}
+	}
+	if len(params) > 0 {
+		sseURL += "?" + params.Encode()
+	}
+	return sseURL
+}
+
+// sseLink is one open event stream.
+type sseLink struct {
+	client *SSEClient
+	body   io.ReadCloser
+	cancel context.CancelFunc
+	jobID  string
+}
+
+// serve reads the stream until it ends. The request's context, a child of ctx,
+// ends a read that is waiting.
+func (l *sseLink) serve(ctx context.Context) error {
+	defer l.cancel()
+	defer l.body.Close()
+	c := l.client
 
 	// One SSE line carries a whole event (data: {...}), and job.completed includes
 	// the job result. The default 64 KiB scanner token made one large result drop
 	// the stream, and with reconnect on it then looped on the same event.
-	scanner := bufio.NewScanner(resp.Body)
+	scanner := bufio.NewScanner(l.body)
 	initial := 64 * 1024
 	if initial > c.opts.MaxMessageBytes {
 		initial = c.opts.MaxMessageBytes // the scanner's limit is the larger of max and the buffer's capacity
@@ -239,13 +243,44 @@ func (c *SSEClient) readLoop() {
 	var eventType string
 	var data strings.Builder
 
-	for scanner.Scan() {
+	// A server that is gone without a word leaves the stream open for ever. What it
+	// sends at regular times (comments, its health, the counts of a queue) tells it
+	// from one that has nothing to say: once that comes, its absence means that
+	// nobody is there. The first comment is a greeting. Until the first event the
+	// client also expects one of these signs, so that a stream that dies as soon as it
+	// is open is noticed. The time a handler takes does not count.
+	quiet := time.AfterFunc(time.Hour, l.cancel)
+	quiet.Stop()
+	defer quiet.Stop()
+	regular, comments, anEvent := false, 0, false
+	var longest time.Duration // the longest pause so far
+
+	for {
+		watching := regular || !anEvent
+		if watching {
+			quiet.Reset(max(c.idle+c.answerWait, 3*longest))
+		}
+		began := time.Now()
+		more := scanner.Scan()
+		if watching && !quiet.Stop() && ctx.Err() == nil {
+			return errSilent
+		}
+		if !more {
+			break
+		}
 		line := scanner.Text()
+		longest = max(longest, time.Since(began))
 
 		// Empty line signals end of event
 		if line == "" {
 			if data.Len() > 0 {
-				c.handleSSEEvent(eventType, data.String())
+				event := c.decodeSSEEvent(eventType, data.String())
+				anEvent = true
+				regular = regular || event.Type == EventSystemHealth || event.Type == EventPing || event.Type == EventQueueStats
+				c.deliver(ctx, func() { c.handleEvent(&event) })
+				if l.finishedBy(&event) {
+					return &permanentError{errJobFinished}
+				}
 			}
 			// Reset even when the event had no data, so an "event:" line cannot
 			// leak its type onto the next event.
@@ -265,17 +300,40 @@ func (c *SSEClient) readLoop() {
 		} else if strings.HasPrefix(line, ":") {
 			// Comment line, ignore (often used for keep-alive)
 			c.log("SSE comment: %s", line)
+			comments++
+			regular = regular || comments > 1
 		}
 	}
 
 	if err := scanner.Err(); err != nil {
-		c.log("SSE read error: %v", err)
+		return fmt.Errorf("SSE read error: %w", err)
 	}
-
-	c.handleDisconnect()
+	return errors.New("the server closed the stream")
 }
 
-func (c *SSEClient) handleSSEEvent(eventType string, data string) {
+// finishedBy reports whether event is the last one of a job stream. The server
+// closes the stream after it; opening it again would only repeat the event.
+func (l *sseLink) finishedBy(event *Event) bool {
+	if l.jobID == "" {
+		return false
+	}
+	switch event.Type {
+	case EventError: // "Job not found": deleted while it was followed
+		return true
+	case EventJobStatusChanged:
+		var change JobEvent
+		if json.Unmarshal(event.Data, &change) != nil {
+			return false
+		}
+		switch change.Status {
+		case "completed", "failed", "deadletter", "cancelled":
+			return true
+		}
+	}
+	return false
+}
+
+func (c *SSEClient) decodeSSEEvent(eventType string, data string) Event {
 	c.log("Received SSE event: type=%s data=%s", eventType, data)
 
 	// Parse the event data as JSON
@@ -297,220 +355,23 @@ func (c *SSEClient) handleSSEEvent(eventType string, data string) {
 	// Normalize the server's event type (PascalCase in the JSON body, or a dotted
 	// SSE `event:` name) to the SDK's canonical dotted EventType before dispatch.
 	event.Type = normalizeEventType(event.Type)
-
-	c.dispatchEvent(&event)
+	return event
 }
 
-func (c *SSEClient) dispatchEvent(event *Event) {
-	c.mu.RLock()
-	allHandlers := c.allEventHandlers
-	jobHandlers := c.eventHandlers[event.Type]
-	queueHandlers := c.queueEventHandlers[event.Type]
-	workerHandlers := c.workerEventHandlers[event.Type]
-	c.mu.RUnlock()
-
-	// Call all-event handlers
-	for _, handler := range allHandlers {
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					c.log("Event handler panic: %v", r)
-				}
-			}()
-			handler(event)
-		}()
-	}
-
-	// Parse and dispatch typed events
-	switch {
-	case isJobEvent(event.Type):
-		var jobEvent JobEvent
-		if err := json.Unmarshal(event.Data, &jobEvent); err == nil {
-			for _, handler := range jobHandlers {
-				func() {
-					defer func() {
-						if r := recover(); r != nil {
-							c.log("Job event handler panic: %v", r)
-						}
-					}()
-					handler(&jobEvent)
-				}()
-			}
-		}
-	case isQueueEvent(event.Type):
-		var queueEvent QueueEvent
-		if err := json.Unmarshal(event.Data, &queueEvent); err == nil {
-			for _, handler := range queueHandlers {
-				func() {
-					defer func() {
-						if r := recover(); r != nil {
-							c.log("Queue event handler panic: %v", r)
-						}
-					}()
-					handler(&queueEvent)
-				}()
-			}
-		}
-	case isWorkerEvent(event.Type):
-		var workerEvent WorkerEvent
-		if err := json.Unmarshal(event.Data, &workerEvent); err == nil {
-			for _, handler := range workerHandlers {
-				func() {
-					defer func() {
-						if r := recover(); r != nil {
-							c.log("Worker event handler panic: %v", r)
-						}
-					}()
-					handler(&workerEvent)
-				}()
-			}
-		}
-	}
+func (c *SSEClient) handleSSEEvent(eventType string, data string) {
+	event := c.decodeSSEEvent(eventType, data)
+	c.handleEvent(&event)
 }
 
-func (c *SSEClient) handleDisconnect() {
-	c.mu.Lock()
-	if c.state == StateDisconnected {
-		c.mu.Unlock()
-		return
-	}
-
-	if c.resp != nil {
-		c.resp.Body.Close()
-		c.resp = nil
-	}
-
-	if !c.opts.AutoReconnect {
-		c.setState(StateDisconnected)
-		c.mu.Unlock()
-		return
-	}
-
-	// A connection that stayed up is not part of a failure streak. Resetting on
-	// every successful TCP connect instead let a server that accepts and then
-	// closes (or a repeating oversized event) reconnect forever without ever
-	// reaching MaxReconnectAttempts.
-	if !c.connectedAt.IsZero() && time.Since(c.connectedAt) >= stableConnection {
-		c.reconnectAttempts = 0
-	}
-	c.connectedAt = time.Time{}
-
-	c.reconnectAttempts++
-	if c.opts.MaxReconnectAttempts > 0 && c.reconnectAttempts > c.opts.MaxReconnectAttempts {
-		c.setState(StateDisconnected)
-		c.mu.Unlock()
-		c.log("Max reconnect attempts reached")
-		return
-	}
-
-	attempt := c.reconnectAttempts
-	c.setState(StateReconnecting)
-	c.mu.Unlock()
-
-	// Calculate backoff delay (clamped so it can never overflow to zero).
-	delay := reconnectBackoff(c.opts.ReconnectDelay, c.opts.MaxReconnectDelay, attempt)
-
-	c.log("Reconnecting in %v (attempt %d)", delay, attempt)
-
-	timer := time.AfterFunc(delay, func() {
-		// Bail out if the user disconnected while the timer was pending.
-		c.mu.RLock()
-		state := c.state
-		c.mu.RUnlock()
-		if state == StateDisconnected {
-			return
-		}
-		if err := c.doConnect(); err != nil {
-			c.log("Reconnect failed: %v", err)
-			c.handleDisconnect()
-		}
-	})
-
-	// Store the timer so Disconnect() can cancel a pending reconnect.
-	c.mu.Lock()
-	if c.state == StateDisconnected {
-		// A Disconnect() raced in between; cancel immediately.
-		timer.Stop()
-	} else {
-		c.reconnectTimer = timer
-	}
-	c.mu.Unlock()
-}
-
-// credential is the bearer credential for the stream: the JWT if one is
-// configured, otherwise the API key.
-func (c *SSEClient) credential() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if c.opts.Token != "" {
-		return c.opts.Token
-	}
-	return c.opts.APIKey
-}
-
-func (c *SSEClient) buildSSEURL() string {
-	baseURL := strings.TrimSuffix(c.opts.BaseURL, "/")
-	sseURL := baseURL + "/api/v1/events"
-
+// handleEvent applies the part of the filter that the server does not know.
+func (c *SSEClient) handleEvent(event *Event) {
 	c.mu.RLock()
 	filter := c.filter
 	c.mu.RUnlock()
-
-	// The credential travels in the Authorization header only, never the URL.
-	params := url.Values{}
-
-	// Build query parameters from filter
-	if filter != nil {
-		if filter.QueueName != "" {
-			params.Set("queue", filter.QueueName)
-		}
-		if filter.JobID != "" {
-			params.Set("job_id", filter.JobID)
-		}
-		if filter.WorkerID != "" {
-			params.Set("worker_id", filter.WorkerID)
-		}
-		if len(filter.Events) > 0 {
-			params.Set("events", strings.Join(filter.Events, ","))
+	if filter != nil && filter.WorkerID != "" && !concernsConnection(event.Type) {
+		if !(SubscriptionFilter{WorkerID: filter.WorkerID}).matches(event) {
+			return
 		}
 	}
-
-	if len(params) > 0 {
-		sseURL += "?" + params.Encode()
-	}
-
-	return sseURL
-}
-
-func (c *SSEClient) setState(state ConnectionState) {
-	if c.state == state {
-		return
-	}
-	c.state = state
-
-	// Make a copy of handlers to call outside the lock
-	handlers := make([]StateChangeHandler, len(c.stateChangeHandlers))
-	copy(handlers, c.stateChangeHandlers)
-
-	// Call handlers outside the lock (we're already holding it)
-	go func() {
-		for _, handler := range handlers {
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						c.log("State change handler panic: %v", r)
-					}
-				}()
-				handler(state)
-			}()
-		}
-	}()
-}
-
-func (c *SSEClient) log(format string, args ...any) {
-	if c.opts.Logger != nil {
-		c.opts.Logger(format, args...)
-	} else if c.opts.Debug {
-		fmt.Printf("[spooled-sse] "+format+"\n", args...)
-	}
+	c.dispatchEvent(event)
 }

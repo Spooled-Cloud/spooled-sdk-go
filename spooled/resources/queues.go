@@ -2,7 +2,6 @@ package resources
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/spooled-cloud/spooled-sdk-go/internal/httpx"
@@ -29,16 +28,17 @@ type QueueListItem struct {
 
 // QueueConfig represents full queue configuration (from Get).
 type QueueConfig struct {
-	ID             string         `json:"id"`
-	OrganizationID string         `json:"organization_id"`
-	QueueName      string         `json:"queue_name"`
-	MaxRetries     int            `json:"max_retries"`
-	DefaultTimeout int            `json:"default_timeout"`
-	RateLimit      *int           `json:"rate_limit,omitempty"`
-	Enabled        bool           `json:"enabled"`
-	Settings       map[string]any `json:"settings"`
-	CreatedAt      time.Time      `json:"created_at"`
-	UpdatedAt      time.Time      `json:"updated_at"`
+	ID             string `json:"id"`
+	OrganizationID string `json:"organization_id"`
+	QueueName      string `json:"queue_name"`
+	MaxRetries     int    `json:"max_retries"`
+	DefaultTimeout int    `json:"default_timeout"`
+	RateLimit      *int   `json:"rate_limit,omitempty"`
+	Enabled        bool   `json:"enabled"`
+	// Settings is nil when the stored value is not a JSON object.
+	Settings  map[string]any `json:"settings"`
+	CreatedAt time.Time      `json:"created_at"`
+	UpdatedAt time.Time      `json:"updated_at"`
 }
 
 // List retrieves all queue configurations.
@@ -53,7 +53,11 @@ func (r *QueuesResource) List(ctx context.Context) ([]QueueListItem, error) {
 // Get retrieves a specific queue configuration.
 func (r *QueuesResource) Get(ctx context.Context, name string) (*QueueConfig, error) {
 	var result QueueConfig
-	if err := r.base.Get(ctx, fmt.Sprintf("/api/v1/queues/%s", name), &result); err != nil {
+	path, err := namePath("/api/v1/queues/%s", "queue name", name)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Get(ctx, path, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -65,6 +69,9 @@ type UpdateQueueConfigRequest struct {
 	DefaultTimeout *int  `json:"default_timeout,omitempty"`
 	RateLimit      *int  `json:"rate_limit,omitempty"`
 	Enabled        *bool `json:"enabled,omitempty"`
+	// Settings replaces the queue's settings, any JSON value up to 64 KiB. Nil
+	// keeps them.
+	Settings any `json:"settings,omitempty"`
 }
 
 // UpdateConfig updates a queue's configuration.
@@ -72,7 +79,11 @@ type UpdateQueueConfigRequest struct {
 // PUT /queues/{name}/config — PUT /queues/{name} is 405 (that path is GET/DELETE only).
 func (r *QueuesResource) UpdateConfig(ctx context.Context, name string, req *UpdateQueueConfigRequest) (*QueueConfig, error) {
 	var result QueueConfig
-	if err := r.base.Put(ctx, fmt.Sprintf("/api/v1/queues/%s/config", name), req, &result); err != nil {
+	path, err := namePath("/api/v1/queues/%s/config", "queue name", name)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Put(ctx, path, req, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -90,12 +101,18 @@ type QueueStats struct {
 	AvgProcessingTimeMs *float64 `json:"avg_processing_time_ms,omitempty"`
 	MaxJobAgeSeconds    *int     `json:"max_job_age_seconds,omitempty"`
 	ActiveWorkers       int      `json:"active_workers"`
+	// DeadletterJobs counts the jobs of the queue in the dead letter queue.
+	DeadletterJobs int `json:"deadletter_jobs"`
 }
 
 // GetStats retrieves statistics for a queue.
 func (r *QueuesResource) GetStats(ctx context.Context, name string) (*QueueStats, error) {
 	var result QueueStats
-	if err := r.base.Get(ctx, fmt.Sprintf("/api/v1/queues/%s/stats", name), &result); err != nil {
+	path, err := namePath("/api/v1/queues/%s/stats", "queue name", name)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Get(ctx, path, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -121,7 +138,11 @@ func (r *QueuesResource) Pause(ctx context.Context, name string, req *PauseQueue
 	if body == nil {
 		body = &PauseQueueRequest{}
 	}
-	if err := r.base.Post(ctx, fmt.Sprintf("/api/v1/queues/%s/pause", name), body, &result); err != nil {
+	path, err := namePath("/api/v1/queues/%s/pause", "queue name", name)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Post(ctx, path, body, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -137,7 +158,11 @@ type ResumeQueueResponse struct {
 // Resume resumes a paused queue.
 func (r *QueuesResource) Resume(ctx context.Context, name string) (*ResumeQueueResponse, error) {
 	var result ResumeQueueResponse
-	if err := r.base.Post(ctx, fmt.Sprintf("/api/v1/queues/%s/resume", name), nil, &result); err != nil {
+	path, err := namePath("/api/v1/queues/%s/resume", "queue name", name)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Post(ctx, path, nil, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -145,5 +170,9 @@ func (r *QueuesResource) Resume(ctx context.Context, name string) (*ResumeQueueR
 
 // Delete deletes a queue configuration.
 func (r *QueuesResource) Delete(ctx context.Context, name string) error {
-	return r.base.Delete(ctx, fmt.Sprintf("/api/v1/queues/%s", name))
+	path, err := namePath("/api/v1/queues/%s", "queue name", name)
+	if err != nil {
+		return err
+	}
+	return r.base.Delete(ctx, path)
 }

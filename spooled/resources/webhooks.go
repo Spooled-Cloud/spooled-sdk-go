@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/spooled-cloud/spooled-sdk-go/internal/httpx"
@@ -130,7 +129,11 @@ func (r *WebhooksResource) Create(ctx context.Context, req *CreateOutgoingWebhoo
 // Get retrieves a specific outgoing webhook.
 func (r *WebhooksResource) Get(ctx context.Context, id string) (*OutgoingWebhook, error) {
 	var result OutgoingWebhook
-	if err := r.base.Get(ctx, fmt.Sprintf("/api/v1/outgoing-webhooks/%s", id), &result); err != nil {
+	path, err := idPath("/api/v1/outgoing-webhooks/%s", "webhook id", id)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Get(ctx, path, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -198,7 +201,11 @@ func (r UpdateOutgoingWebhookRequest) MarshalJSON() ([]byte, error) {
 // the plan webhook cap and can fail with 429 QUOTA_EXCEEDED.
 func (r *WebhooksResource) Update(ctx context.Context, id string, req *UpdateOutgoingWebhookRequest) (*OutgoingWebhook, error) {
 	var result OutgoingWebhook
-	if err := r.base.Put(ctx, fmt.Sprintf("/api/v1/outgoing-webhooks/%s", id), req, &result); err != nil {
+	path, err := idPath("/api/v1/outgoing-webhooks/%s", "webhook id", id)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Put(ctx, path, req, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -206,7 +213,11 @@ func (r *WebhooksResource) Update(ctx context.Context, id string, req *UpdateOut
 
 // Delete deletes an outgoing webhook.
 func (r *WebhooksResource) Delete(ctx context.Context, id string) error {
-	return r.base.Delete(ctx, fmt.Sprintf("/api/v1/outgoing-webhooks/%s", id))
+	path, err := idPath("/api/v1/outgoing-webhooks/%s", "webhook id", id)
+	if err != nil {
+		return err
+	}
+	return r.base.Delete(ctx, path)
 }
 
 // TestWebhookResponse is the response from testing a webhook.
@@ -220,7 +231,11 @@ type TestWebhookResponse struct {
 // Test sends a test request to a webhook.
 func (r *WebhooksResource) Test(ctx context.Context, id string) (*TestWebhookResponse, error) {
 	var result TestWebhookResponse
-	if err := r.base.Post(ctx, fmt.Sprintf("/api/v1/outgoing-webhooks/%s/test", id), nil, &result); err != nil {
+	path, err := idPath("/api/v1/outgoing-webhooks/%s/test", "webhook id", id)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Post(ctx, path, nil, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -237,9 +252,10 @@ const (
 
 // OutgoingWebhookDelivery represents a webhook delivery attempt.
 type OutgoingWebhookDelivery struct {
-	ID           string                `json:"id"`
-	WebhookID    string                `json:"webhook_id"`
-	Event        WebhookEvent          `json:"event"`
+	ID        string       `json:"id"`
+	WebhookID string       `json:"webhook_id"`
+	Event     WebhookEvent `json:"event"`
+	// Payload is the delivered JSON object.
 	Payload      map[string]any        `json:"payload"`
 	Status       WebhookDeliveryStatus `json:"status"`
 	StatusCode   *int                  `json:"status_code,omitempty"`
@@ -269,7 +285,11 @@ type ListDeliveriesParams struct {
 // starter, 30 on pro, 90 on enterprise. Copy anything you need to keep longer.
 func (r *WebhooksResource) Deliveries(ctx context.Context, id string, params *ListDeliveriesParams) ([]OutgoingWebhookDelivery, error) {
 	var result []OutgoingWebhookDelivery
-	if err := r.base.Get(ctx, fmt.Sprintf("/api/v1/outgoing-webhooks/%s/deliveries", id), &result); err != nil {
+	path, err := idPath("/api/v1/outgoing-webhooks/%s/deliveries", "webhook id", id)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Get(ctx, path, &result); err != nil {
 		return nil, err
 	}
 	if params == nil {
@@ -299,7 +319,16 @@ type RetryDeliveryResponse struct {
 // the webhook's FailureCount to 0.
 func (r *WebhooksResource) RetryDelivery(ctx context.Context, webhookID, deliveryID string) (*RetryDeliveryResponse, error) {
 	var result RetryDeliveryResponse
-	if err := r.base.Post(ctx, fmt.Sprintf("/api/v1/outgoing-webhooks/%s/retry/%s", webhookID, deliveryID), nil, &result); err != nil {
+	webhook, err := httpx.IDSegment("webhook id", webhookID)
+	if err != nil {
+		return nil, err
+	}
+	delivery, err := httpx.IDSegment("delivery id", deliveryID)
+	if err != nil {
+		return nil, err
+	}
+	path := "/api/v1/outgoing-webhooks/" + webhook + "/retry/" + delivery
+	if err := r.base.Post(ctx, path, nil, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil

@@ -55,7 +55,10 @@ type Workflow struct {
 	CreatedAt      time.Time      `json:"created_at"`
 	StartedAt      *time.Time     `json:"started_at,omitempty"`
 	CompletedAt    *time.Time     `json:"completed_at,omitempty"`
-	Metadata       map[string]any `json:"metadata,omitempty"`
+	// Metadata is the workflow's metadata when it is a JSON object, and nil
+	// otherwise. RawMetadata has it whatever its JSON type.
+	Metadata    map[string]any `json:"metadata,omitempty"`
+	RawMetadata any            `json:"-"`
 }
 
 // UnmarshalJSON maps GET /workflows/{id} progress counts onto TotalJobs.
@@ -64,6 +67,9 @@ func (w *Workflow) UnmarshalJSON(data []byte) error {
 	type workflowAlias Workflow
 	aux := struct {
 		*workflowAlias
+		// Hides the field of the alias. An array or a string there used to fail the
+		// workflow, and with it every list that contained it.
+		Metadata any `json:"metadata"`
 		Progress *struct {
 			Total     int `json:"total"`
 			Completed int `json:"completed"`
@@ -73,6 +79,8 @@ func (w *Workflow) UnmarshalJSON(data []byte) error {
 	if err := unmarshalJSON(data, &aux); err != nil {
 		return err
 	}
+	w.RawMetadata = aux.Metadata
+	w.Metadata, _ = aux.Metadata.(map[string]any)
 	restoreNumbers(reflect.ValueOf(w)) // also for callers that json.Unmarshal a Workflow directly
 	if aux.Progress != nil {
 		if w.TotalJobs == 0 {
@@ -133,6 +141,8 @@ type WorkflowJobDefinition struct {
 	Priority       *int            `json:"priority,omitempty"`
 	MaxRetries     *int            `json:"max_retries,omitempty"`
 	TimeoutSeconds *int            `json:"timeout_seconds,omitempty"`
+	// ExpiresAt removes the job if it has not started by then.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 
 // CreateWorkflowRequest is the request to create a workflow.
@@ -201,7 +211,11 @@ func (r *WorkflowsResource) Create(ctx context.Context, req *CreateWorkflowReque
 // Get retrieves a specific workflow.
 func (r *WorkflowsResource) Get(ctx context.Context, id string) (*Workflow, error) {
 	var result Workflow
-	if err := r.base.Get(ctx, fmt.Sprintf("/api/v1/workflows/%s", id), &result); err != nil {
+	path, err := idPath("/api/v1/workflows/%s", "workflow id", id)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Get(ctx, path, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -209,13 +223,21 @@ func (r *WorkflowsResource) Get(ctx context.Context, id string) (*Workflow, erro
 
 // Cancel cancels a workflow.
 func (r *WorkflowsResource) Cancel(ctx context.Context, id string) error {
-	return r.base.Post(ctx, fmt.Sprintf("/api/v1/workflows/%s/cancel", id), nil, nil)
+	path, err := idPath("/api/v1/workflows/%s/cancel", "workflow id", id)
+	if err != nil {
+		return err
+	}
+	return r.base.Post(ctx, path, nil, nil)
 }
 
 // Retry retries a failed workflow.
 func (r *WorkflowsResource) Retry(ctx context.Context, id string) (*Workflow, error) {
 	var result Workflow
-	if err := r.base.Post(ctx, fmt.Sprintf("/api/v1/workflows/%s/retry", id), nil, &result); err != nil {
+	path, err := idPath("/api/v1/workflows/%s/retry", "workflow id", id)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Post(ctx, path, nil, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -337,7 +359,11 @@ func timeoutSecondsFromMs(ms *int64) int {
 // Those rows carry no job key, so Key is empty: see CreateWorkflowResponse.ApplyKeys.
 func (r *WorkflowJobsResource) ListJobs(ctx context.Context, workflowID string) ([]WorkflowJob, error) {
 	var detail workflowDetail
-	if err := r.base.Get(ctx, fmt.Sprintf("/api/v1/workflows/%s", workflowID), &detail); err != nil {
+	path, err := idPath("/api/v1/workflows/%s", "workflow id", workflowID)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Get(ctx, path, &detail); err != nil {
 		return nil, err
 	}
 	return jobsFromWorkflowDetail(detail), nil
@@ -414,7 +440,11 @@ type JobWithDependencies struct {
 // GetJobDependencies retrieves dependencies for a job.
 func (r *WorkflowsResource) GetJobDependencies(ctx context.Context, jobID string) (*JobWithDependencies, error) {
 	var result JobWithDependencies
-	if err := r.base.Get(ctx, fmt.Sprintf("/api/v1/jobs/%s/dependencies", jobID), &result); err != nil {
+	path, err := jobPath("/api/v1/jobs/%s/dependencies", jobID)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Get(ctx, path, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -437,7 +467,11 @@ type AddDependenciesResponse struct {
 // AddJobDependencies adds dependencies to a job.
 func (r *WorkflowsResource) AddJobDependencies(ctx context.Context, jobID string, req *AddDependenciesRequest) (*AddDependenciesResponse, error) {
 	var result AddDependenciesResponse
-	if err := r.base.Post(ctx, fmt.Sprintf("/api/v1/jobs/%s/dependencies", jobID), req, &result); err != nil {
+	path, err := jobPath("/api/v1/jobs/%s/dependencies", jobID)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Post(ctx, path, req, &result); err != nil {
 		return nil, err
 	}
 	if !result.Success {

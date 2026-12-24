@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/spooled-cloud/spooled-sdk-go/internal/version"
@@ -106,7 +108,8 @@ func NewTransport(cfg Config) *Transport {
 	}
 
 	httpClient := &http.Client{
-		Timeout: cfg.Timeout,
+		Timeout:       cfg.Timeout,
+		CheckRedirect: RefuseRedirect,
 	}
 
 	t := &Transport{
@@ -156,11 +159,39 @@ func (t *Transport) SetAccessToken(token string) {
 	}
 }
 
-// getAccessToken returns the current access token under a read lock.
+// getAccessToken returns the current access token. The refresher holds the
+// newest one; a copy of it could be older than what another goroutine just got.
 func (t *Transport) getAccessToken() string {
+	if t.tokenRefresher != nil {
+		if token := t.tokenRefresher.GetAccessToken(); token != "" {
+			return token
+		}
+	}
 	t.tokenMu.RLock()
 	defer t.tokenMu.RUnlock()
 	return t.accessToken
+}
+
+// AccessToken returns the access token for a connection that Do does not make
+// (the realtime clients), renewed when it has run out or when it is the one the
+// server refused. If the API refuses to renew it, that is the error: there is no
+// token any more. If it cannot be renewed now, the old one is returned.
+func (t *Transport) AccessToken(ctx context.Context, refused string) (string, error) {
+	if t.tokenRefresher != nil {
+		var err error
+		if token := t.getAccessToken(); token != "" && token == refused {
+			err = t.tokenRefresher.Renew(ctx, refused)
+		} else {
+			err = t.tokenRefresher.RefreshIfNeeded(ctx)
+		}
+		if err != nil {
+			t.log("token refresh failed", "error", err)
+			if IsAuthenticationError(err) && FromAPI(err) {
+				return "", err
+			}
+		}
+	}
+	return t.getAccessToken(), ctx.Err()
 }
 
 // setAccessToken stores the access token under a write lock.
@@ -223,6 +254,15 @@ type Response struct {
 	RequestID  string
 }
 
+// verdict is what a call says about the health of the server.
+type verdict int
+
+const (
+	verdictNone    verdict = iota // nothing: the request was not sent or the caller gave up
+	verdictHealthy                // the server answered, even if it refused (4xx, 429)
+	verdictFailing                // 5xx, 408, no connection, no answer in time
+)
+
 // Do executes an HTTP request with retry and circuit breaker logic.
 func (t *Transport) Do(ctx context.Context, req *Request) (*Response, error) {
 	// Check circuit breaker
@@ -234,96 +274,126 @@ func (t *Transport) Do(ctx context.Context, req *Request) (*Response, error) {
 		return nil, NewCircuitBreakerOpenError()
 	}
 
+	resp, health, err := t.send(ctx, req)
+
+	// The breaker counts calls, not attempts.
+	if breaker != nil {
+		switch health {
+		case verdictHealthy:
+			breaker.RecordSuccess()
+		case verdictFailing:
+			breaker.RecordFailure()
+		default:
+			breaker.Release()
+		}
+	}
+	return resp, err
+}
+
+// send makes the attempts of one call. The verdict is that of the last attempt
+// the server had a chance to answer.
+func (t *Transport) send(ctx context.Context, req *Request) (*Response, verdict, error) {
+	refreshes := t.tokenRefresher != nil && t.autoRefreshToken && (!req.UseAdminKey || t.adminKey == "")
+
 	// Refresh token proactively if needed
-	if t.tokenRefresher != nil && t.autoRefreshToken {
+	if refreshes {
 		if err := t.tokenRefresher.RefreshIfNeeded(ctx); err != nil {
 			t.log("proactive token refresh failed", "error", err)
-		} else if token := t.tokenRefresher.GetAccessToken(); token != "" {
-			t.setAccessToken(token)
 		}
 	}
 
-	var lastErr error
-	maxAttempts := t.retry.MaxRetries + 1
-	tokenRefreshAttempted := false
-
-retryLoop:
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if attempt > 0 {
-			// Wait before retry.
-			delay := t.nextRetryDelay(attempt, lastErr)
-			t.log("retrying request", "attempt", attempt, "delay", delay, "path", req.Path)
-
-			select {
-			case <-ctx.Done():
-				// Client-side cancellation. Break out so the breaker outcome is
-				// still recorded once below (releasing any half-open probe);
-				// ctx.Err() is non-retryable, so it is treated as a benign,
-				// non-failure outcome rather than tripping the breaker.
-				lastErr = ctx.Err()
-				break retryLoop
-			case <-time.After(delay):
-			}
-		}
-
-		resp, err := t.doOnce(ctx, req)
+	var (
+		lastErr   error // of the last attempt that was not cut short by the caller
+		health    verdict
+		refreshed bool
+		landed    bool // an attempt may have been carried out although no answer came
+		waited    time.Duration
+	)
+	for attempt := 0; ; {
+		token := t.getAccessToken()
+		resp, err := t.doOnce(ctx, req, token)
 		if err == nil {
-			// Success - record for circuit breaker
-			if breaker != nil {
-				breaker.RecordSuccess()
-			}
-			return resp, nil
+			return resp, verdictHealthy, nil
 		}
 
+		apiErr, isAPIErr := AsAPIError(err)
+		answered := isAPIErr && apiErr.StatusCode > 0
+		switch {
+		case answered && apiErr.foreign && !isServerTrouble(apiErr.StatusCode):
+			health = verdictNone // a proxy, whose backend may be away or not
+		case answered && !isServerTrouble(apiErr.StatusCode):
+			health = verdictHealthy
+		case answered:
+			health = verdictFailing
+			landed = true
+		case ctx.Err() != nil:
+			// The caller's own deadline or cancellation says nothing about the
+			// server. What an earlier attempt was told is worth more than that.
+			return nil, health, gaveUp(lastErr, err)
+		case isAPIErr && IsRetryable(err): // no connection, or no answer in time
+			health = verdictFailing
+			landed = landed || !apiErr.unsent
+		default: // the request could not be built
+			return nil, health, err
+		}
+		apiErr.mayHaveLanded = landed
 		lastErr = err
 
 		// Check for 401 and try to refresh token (only once)
-		if IsAuthenticationError(err) && t.tokenRefresher != nil && t.autoRefreshToken && !tokenRefreshAttempted {
-			tokenRefreshAttempted = true
+		if IsAuthenticationError(err) && refreshes && !refreshed {
+			refreshed = true
 			t.log("received 401, attempting token refresh")
-			// Use ForceRefresh since we got a 401 (token is definitely invalid)
-			if refreshErr := t.tokenRefresher.ForceRefresh(ctx); refreshErr == nil {
-				if token := t.tokenRefresher.GetAccessToken(); token != "" {
-					t.setAccessToken(token)
-					// Retry immediately without counting as a retry attempt
-					attempt--
-					continue
-				}
-			} else {
+			if refreshErr := t.tokenRefresher.Renew(ctx, token); refreshErr != nil {
 				t.log("token refresh failed", "error", refreshErr)
+			} else if t.getAccessToken() != "" {
+				continue // at once, and not counted as a retry
 			}
 		}
 
-		// Check if we should retry
 		if !t.shouldRetry(req, err, attempt) {
-			break retryLoop
+			return nil, health, err
+		}
+		attempt++
+		delay, inTime := t.nextRetryDelay(attempt, err, waited)
+		if !inTime {
+			t.log("not retrying: the server asks for a longer wait", "path", req.Path, "error", err)
+			return nil, health, err
+		}
+		waited += delay
+		t.log("retrying request", "attempt", attempt, "delay", delay, "path", req.Path)
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, health, gaveUp(lastErr, ctx.Err())
+		case <-timer.C:
 		}
 	}
+}
 
-	// Record the outcome for the circuit breaker exactly once per Do() call,
-	// based on the final error class (not per retry attempt):
-	//   - retryable errors (5xx, 429, network, timeout) indicate backend or
-	//     transport trouble and count as a breaker failure;
-	//   - non-retryable errors are client/validation errors (4xx) where the
-	//     backend responded correctly, so they are treated as healthy and do
-	//     NOT trip the breaker. That includes a 429 QUOTA_EXCEEDED (the backend
-	//     is fine, the plan is full);
-	//   - a request the caller canceled says nothing about backend health, so it
-	//     is not a failure either (a worker's claim poll canceled at shutdown
-	//     used to count as one).
-	if breaker != nil {
-		if IsRetryable(lastErr) && !errors.Is(lastErr, context.Canceled) {
-			breaker.RecordFailure()
-		} else {
-			breaker.RecordSuccess()
-		}
+// isServerTrouble reports whether a status says that the server, or something in
+// front of it, is failing. 429 does not: a server that counts requests works.
+func isServerTrouble(status int) bool {
+	return status >= 500 || status == http.StatusRequestTimeout
+}
+
+// gaveUp is the error of a call that ended because ctx was done: the last answer
+// of the server, if there was one, together with the reason.
+func gaveUp(lastErr, reason error) error {
+	if lastErr == nil {
+		return reason
 	}
-
-	return nil, lastErr
+	return fmt.Errorf("%w (gave up retrying: %w)", lastErr, reason)
 }
 
 // doOnce executes a single HTTP request.
-func (t *Transport) doOnce(ctx context.Context, req *Request) (*Response, error) {
+func (t *Transport) doOnce(ctx context.Context, req *Request, accessToken string) (*Response, error) {
+	// Query parameters travel in req.Query. A "?" or "#" in the path is an id or a
+	// name that was not escaped, and would change what the request means.
+	if strings.ContainsAny(req.Path, "?#") {
+		return nil, invalidPathParameter("path", req.Path, `it may not contain "?" or "#"`)
+	}
 	// Build URL
 	fullURL := t.baseURL + req.Path
 	if len(req.Query) > 0 {
@@ -363,9 +433,7 @@ func (t *Transport) doOnce(ctx context.Context, req *Request) (*Response, error)
 		httpReq.Header.Set("Content-Type", "application/json")
 	}
 
-	// Set auth header. Read the access token once under the lock; it may be
-	// mutated concurrently by token refresh in other goroutines.
-	accessToken := t.getAccessToken()
+	// Set auth header
 	if req.UseAdminKey && t.adminKey != "" {
 		httpReq.Header.Set("X-Admin-Key", t.adminKey)
 	} else if accessToken != "" {
@@ -387,20 +455,25 @@ func (t *Transport) doOnce(ctx context.Context, req *Request) (*Response, error)
 
 	// Execute request
 	t.log("executing request", "method", req.Method, "url", fullURL)
+	started := time.Now()
+	var connected atomic.Bool
+	httpReq = httpReq.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	}))
 	httpResp, err := t.client.Do(httpReq)
 	if err != nil {
-		// Check for timeout
-		if ctx.Err() != nil {
-			return nil, NewTimeoutError(t.client.Timeout, ctx.Err())
+		err = t.transportError(ctx, err, started)
+		if apiErr, ok := AsAPIError(err); ok {
+			apiErr.unsent = !connected.Load()
 		}
-		return nil, NewNetworkError(err)
+		return nil, err
 	}
 	defer httpResp.Body.Close()
 
-	// Read body
+	// Read body. If it breaks off, the status of an error answer still counts.
 	body, err := io.ReadAll(httpResp.Body)
-	if err != nil {
-		return nil, NewNetworkError(fmt.Errorf("failed to read response body: %w", err))
+	if err != nil && httpResp.StatusCode < 400 {
+		return nil, t.transportError(ctx, fmt.Errorf("failed to read response body: %w", err), started)
 	}
 
 	resp := &Response{
@@ -413,31 +486,65 @@ func (t *Transport) doOnce(ctx context.Context, req *Request) (*Response, error)
 	t.log("received response", "status", resp.StatusCode, "request_id", resp.RequestID)
 
 	// Check for errors
+	if target := RedirectTarget(httpResp); target != "" {
+		return nil, &APIError{
+			StatusCode: resp.StatusCode,
+			Code:       CodeRedirect,
+			Message:    fmt.Sprintf("the server redirects to %s; redirects are not followed, correct the base URL", target),
+			RequestID:  resp.RequestID,
+			RawBody:    body,
+			foreign:    !isFromAPI(httpResp.Header, body),
+		}
+	}
 	if httpResp.StatusCode >= 400 {
 		return nil, ParseErrorFromResponse(httpResp.StatusCode, body, httpResp.Header)
+	}
+	if strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/html") {
+		// The API has no web pages: this is a proxy's maintenance page, or a base URL
+		// that points to a website. Nobody has done what was asked.
+		return nil, NewNetworkError(fmt.Errorf("status %d with a web page instead of an answer of the API; "+
+			"check the base URL if it stays that way", resp.StatusCode))
 	}
 
 	return resp, nil
 }
 
-// nextRetryDelay computes the wait before the given retry attempt (1-based).
-// It uses exponential backoff, but honors a server-provided Retry-After on 429
-// responses: the wait is never shorter than the server asked for, never
-// shorter than the exponential backoff, and never longer than the configured
-// MaxDelay.
-func (t *Transport) nextRetryDelay(attempt int, lastErr error) time.Duration {
-	delay := t.retry.Delay(attempt - 1)
-
-	var rateLimitErr *RateLimitError
-	if errors.As(lastErr, &rateLimitErr) && rateLimitErr.RetryAfter > 0 {
-		if rateLimitErr.RetryAfter > delay {
-			delay = rateLimitErr.RetryAfter
+// transportError says why no complete answer arrived: the caller canceled, a
+// deadline passed (the caller's or the client's own timeout), or the network
+// failed.
+func (t *Transport) transportError(ctx context.Context, err error, started time.Time) error {
+	elapsed := time.Since(started).Round(time.Millisecond)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if errors.Is(ctxErr, context.Canceled) {
+			return fmt.Errorf("request canceled: %w", ctxErr)
 		}
-		if delay > t.retry.MaxDelay {
-			delay = t.retry.MaxDelay
-		}
+		return NewTimeoutError(elapsed, ctxErr)
 	}
-	return delay
+	var netErr interface{ Timeout() bool }
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		if t.client.Timeout > 0 && elapsed > t.client.Timeout {
+			elapsed = t.client.Timeout
+		}
+		// The client's own timeout is a NetworkError by type, for the programs that
+		// look for one, and a TimeoutError for errors.As.
+		return NewNetworkError(NewTimeoutError(elapsed, err))
+	}
+	return NewNetworkError(err)
+}
+
+// nextRetryDelay computes the wait before the given retry attempt (1-based):
+// exponential backoff, or as long as the server asked for with Retry-After if
+// that is longer. All waits of a call together stay under MaxRetries * MaxDelay.
+// A server that asks for more gets no early retry it said it would refuse:
+// inTime is false and the caller gets the error now.
+func (t *Transport) nextRetryDelay(attempt int, lastErr error, waited time.Duration) (delay time.Duration, inTime bool) {
+	delay = t.retry.Delay(attempt - 1)
+	apiErr, ok := AsAPIError(lastErr)
+	if !ok || apiErr.RetryAfter <= delay {
+		return delay, true
+	}
+	budget := time.Duration(t.retry.MaxRetries)*t.retry.MaxDelay - waited
+	return apiErr.RetryAfter, apiErr.RetryAfter <= budget
 }
 
 // shouldRetry determines if a request should be retried.

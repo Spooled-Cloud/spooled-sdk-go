@@ -575,22 +575,25 @@ func TestTransport_NextRetryDelay_HonorsRetryAfter(t *testing.T) {
 		},
 	})
 
-	// Retry-After longer than the exponential backoff wins.
-	rle := &RateLimitError{APIError: &APIError{StatusCode: 429}, RetryAfter: 2 * time.Second}
-	if got := transport.nextRetryDelay(1, rle); got != 2*time.Second {
-		t.Errorf("expected Retry-After (2s) to be honored, got %v", got)
+	asks := func(wait time.Duration) error {
+		return &RateLimitError{APIError: &APIError{StatusCode: 429, RetryAfter: wait}, RetryAfter: wait}
 	}
-
-	// Retry-After is capped at MaxDelay.
-	big := &RateLimitError{APIError: &APIError{StatusCode: 429}, RetryAfter: time.Hour}
-	if got := transport.nextRetryDelay(1, big); got != 10*time.Second {
-		t.Errorf("expected Retry-After capped at MaxDelay (10s), got %v", got)
-	}
-
-	// Non-rate-limit errors fall back to the exponential backoff (BaseDelay at
-	// the first retry, with jitter disabled).
-	if got := transport.nextRetryDelay(1, NewNetworkError(context.Canceled)); got != 1*time.Millisecond {
-		t.Errorf("expected exponential backoff (1ms) for non-429 error, got %v", got)
+	for _, tc := range []struct {
+		name   string
+		err    error
+		waited time.Duration
+		want   time.Duration
+		inTime bool
+	}{
+		{"longer than the backoff", asks(2 * time.Second), 0, 2 * time.Second, true},
+		{"longer than MaxDelay", asks(25 * time.Second), 0, 25 * time.Second, true},
+		{"longer than all retries together may wait", asks(31 * time.Second), 0, 31 * time.Second, false},
+		{"longer than what is left", asks(25 * time.Second), 10 * time.Second, 25 * time.Second, false},
+		{"not given", NewNetworkError(context.DeadlineExceeded), 0, time.Millisecond, true},
+	} {
+		if got, inTime := transport.nextRetryDelay(1, tc.err, tc.waited); got != tc.want || inTime != tc.inTime {
+			t.Errorf("%s: delay = %v, in time = %v; want %v, %v", tc.name, got, inTime, tc.want, tc.inTime)
+		}
 	}
 }
 

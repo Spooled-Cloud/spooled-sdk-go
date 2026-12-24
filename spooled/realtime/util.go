@@ -11,12 +11,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/spooled-cloud/spooled-sdk-go/internal/httpx"
 )
 
 // realtimeHTTPClient is used for the short-lived login exchange. Realtime
 // connections manage their own long-lived transports, so this client only
 // needs a modest timeout for the login round-trip.
-var realtimeHTTPClient = &http.Client{Timeout: 30 * time.Second}
+var realtimeHTTPClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: httpx.RefuseRedirect}
 
 // tokenLeeway is how long before a JWT's real expiry we treat it as stale, so
 // we refresh proactively instead of racing an expiry mid-(re)connect.
@@ -151,7 +153,7 @@ func realtimeLogin(ctx context.Context, baseURL, apiKey string) (string, error) 
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("login failed with status %d", resp.StatusCode)
+		return "", newStatusError("login failed", resp)
 	}
 
 	var out struct {

@@ -40,11 +40,25 @@ type Options struct {
 	WorkerType string
 	// Concurrency is the maximum concurrent jobs (1-100, default: 5)
 	Concurrency int
-	// PollInterval is the polling interval (default: 1s)
+	// PollInterval is the polling interval (default: 1s). Every poll claims as many
+	// jobs as there are free slots, so at most Concurrency jobs are started per
+	// PollInterval, unless DrainBacklog is set.
 	PollInterval time.Duration
-	// LeaseDuration is the job lease duration in seconds (5-3600, default: 30)
+	// DrainBacklog makes the worker claim the next jobs as soon as a slot is free
+	// when its last claim was filled, instead of waiting for the next poll. It does
+	// so while at least half of the API's rate limit is left and no claim was
+	// answered with 429 in the last 30 seconds. PollInterval then matters only for a
+	// queue that is (almost) empty. Leave it off if PollInterval protects a service
+	// your handler calls.
+	DrainBacklog bool
+	// LeaseDuration is the job lease duration in seconds (5-3600, default: 30). The
+	// worker renews leases in time. When it cannot reach the server, a handler is
+	// canceled once its lease has ended; a renewal that is on its way may take up to
+	// 15 seconds, so it can run that long beside another execution of the job.
 	LeaseDuration int
-	// HeartbeatFraction is the heartbeat interval as a fraction of lease duration (default: 0.5)
+	// HeartbeatFraction is how often a running job's lease is renewed, as a
+	// fraction of LeaseDuration (default: 0.5, at most 0.9: a larger value would
+	// let the lease end before its renewal).
 	HeartbeatFraction float64
 	// ShutdownTimeout is how long Stop (and cancelling the context given to
 	// Start) lets running handlers finish before they are cancelled and their
@@ -95,6 +109,9 @@ type JobContext struct {
 	RetryCount int
 	// MaxRetries is the maximum number of retries
 	MaxRetries int
+	// TimeoutSeconds is how long the handler may run before the worker fails the
+	// job (0 means no limit).
+	TimeoutSeconds int
 	// Progress is not supported: the Spooled API has no job progress route. It
 	// returns an *resources.UnsupportedError (it matches resources.ErrUnsupported
 	// with errors.Is) and makes no request. Returning that error from a handler
@@ -133,8 +150,12 @@ const (
 	// EventJobProgress is never emitted: the API has no job progress route.
 	//
 	// Deprecated: job progress is not supported.
-	EventJobProgress     EventType = "job:progress"
-	EventJobHeartbeat    EventType = "job:heartbeat"
+	EventJobProgress  EventType = "job:progress"
+	EventJobHeartbeat EventType = "job:heartbeat"
+	// EventJobLeaseLost says that another worker has the job, or soon will. Every
+	// execution ends with at most one of job:completed, job:failed and
+	// job:lease_lost. When the server takes neither a result nor a failure, there
+	// is only a worker:error.
 	EventJobLeaseLost    EventType = "job:lease_lost"
 	EventWorkerHeartbeat EventType = "worker:heartbeat"
 )
@@ -200,8 +221,9 @@ type JobFailedData struct {
 	WillRetry bool
 }
 
-// JobLeaseLostData is emitted when the backend rejects an operation because
-// this execution no longer owns the job lease.
+// JobLeaseLostData is emitted when this execution no longer owns the job lease:
+// the backend says so, or no renewal was answered before the lease ran out. The
+// handler's context is canceled; whatever it returns is not sent.
 type JobLeaseLostData struct {
 	JobID     string
 	QueueName string
@@ -219,5 +241,7 @@ type JobProgressData struct {
 	Message string
 }
 
-// EventHandler is a callback for worker events.
+// EventHandler is a callback for worker events. The worker waits for it, so a
+// slow one slows the worker down. It may call Worker.Stop; see there for the
+// events of a running job.
 type EventHandler func(event Event)

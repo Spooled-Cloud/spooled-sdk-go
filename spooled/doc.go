@@ -20,7 +20,7 @@
 // # Creating Jobs
 //
 //	ctx := context.Background()
-//	resp, err := client.Jobs().Create(ctx, &types.CreateJobRequest{
+//	resp, err := client.Jobs().Create(ctx, &resources.CreateJobRequest{
 //		QueueName: "emails",
 //		Payload: map[string]any{
 //			"to":      "user@example.com",
@@ -40,12 +40,15 @@
 //		spooled.WithAPIKey("sp_live_..."),
 //		spooled.WithBaseURL("https://api.spooled.cloud"),
 //		spooled.WithTimeout(30 * time.Second),
-//		spooled.WithRetry(spooled.RetryConfig{
-//			MaxRetries: 3,
-//			BaseDelay:  time.Second,
-//		}),
 //		spooled.WithDebug(true),
 //	)
+//
+// WithRetry and WithCircuitBreaker replace the whole default, so change a copy of
+// it:
+//
+//	retry := spooled.DefaultRetryConfig()
+//	retry.MaxRetries = 5
+//	client, err := spooled.NewClient(spooled.WithRetry(retry))
 //
 // # Error Handling
 //

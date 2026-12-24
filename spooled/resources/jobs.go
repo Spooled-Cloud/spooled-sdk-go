@@ -2,9 +2,12 @@ package resources
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -154,7 +157,11 @@ func (r *JobsResource) CreateAndGet(ctx context.Context, req *CreateJobRequest) 
 // Get retrieves a job by ID.
 func (r *JobsResource) Get(ctx context.Context, id string) (*Job, error) {
 	var result Job
-	if err := r.base.Get(ctx, fmt.Sprintf("/api/v1/jobs/%s", id), &result); err != nil {
+	path, err := jobPath("/api/v1/jobs/%s", id)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Get(ctx, path, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -320,7 +327,11 @@ func (r *JobsResource) History(ctx context.Context, id string, params *JobHistor
 		AddPaginationParams(query, params.Limit, params.Offset)
 	}
 	var page JobHistoryPage
-	hasMore, err := r.base.getPage(ctx, fmt.Sprintf("/api/v1/jobs/%s/history", id), query, &page.Events)
+	path, err := jobPath("/api/v1/jobs/%s/history", id)
+	if err != nil {
+		return nil, err
+	}
+	hasMore, err := r.base.getPage(ctx, path, query, &page.Events)
 	if err != nil {
 		return nil, err
 	}
@@ -333,13 +344,21 @@ func (r *JobsResource) History(ctx context.Context, id string, params *JobHistor
 
 // Cancel cancels a job.
 func (r *JobsResource) Cancel(ctx context.Context, id string) error {
-	return r.base.Delete(ctx, fmt.Sprintf("/api/v1/jobs/%s", id))
+	path, err := jobPath("/api/v1/jobs/%s", id)
+	if err != nil {
+		return err
+	}
+	return r.base.Delete(ctx, path)
 }
 
 // Retry retries a failed job.
 func (r *JobsResource) Retry(ctx context.Context, id string) (*Job, error) {
 	var result Job
-	if err := r.base.Post(ctx, fmt.Sprintf("/api/v1/jobs/%s/retry", id), nil, &result); err != nil {
+	path, err := jobPath("/api/v1/jobs/%s/retry", id)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Post(ctx, path, nil, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -361,7 +380,11 @@ type BoostPriorityResponse struct {
 func (r *JobsResource) BoostPriority(ctx context.Context, id string, req *BoostPriorityRequest) (*BoostPriorityResponse, error) {
 	var result BoostPriorityResponse
 	// Parity with Node/Python: PUT /jobs/{id}/priority
-	if err := r.base.Put(ctx, fmt.Sprintf("/api/v1/jobs/%s/priority", id), req, &result); err != nil {
+	path, err := jobPath("/api/v1/jobs/%s/priority", id)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.Put(ctx, path, req, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -379,10 +402,22 @@ type JobStats struct {
 	Total      int `json:"total"`
 }
 
-// GetStats retrieves job statistics.
+// GetStats retrieves job statistics. GetStatsForQueue counts the jobs of one queue.
 func (r *JobsResource) GetStats(ctx context.Context) (*JobStats, error) {
+	return r.stats(ctx, nil)
+}
+
+// GetStatsForQueue retrieves the job statistics of one queue.
+func (r *JobsResource) GetStatsForQueue(ctx context.Context, queueName string) (*JobStats, error) {
+	if queueName == "" {
+		return nil, errors.New("spooled: GetStatsForQueue needs a queue name; GetStats counts all queues")
+	}
+	return r.stats(ctx, url.Values{"queue_name": {queueName}})
+}
+
+func (r *JobsResource) stats(ctx context.Context, query url.Values) (*JobStats, error) {
 	var result JobStats
-	if err := r.base.Get(ctx, "/api/v1/jobs/stats", &result); err != nil {
+	if err := r.base.GetWithQuery(ctx, "/api/v1/jobs/stats", query, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -496,14 +531,45 @@ type ClaimedJob struct {
 // ClaimJobsResponse is the response from claiming jobs.
 type ClaimJobsResponse struct {
 	Jobs []ClaimedJob `json:"jobs"`
+	// RateLimit is the request budget the API reported with this answer, nil when
+	// it reported none.
+	RateLimit *RateLimit `json:"-"`
+}
+
+// RateLimit is a request budget: the X-RateLimit-Limit and X-RateLimit-Remaining
+// headers of an answer.
+type RateLimit struct {
+	Limit     int
+	Remaining int
+}
+
+func rateLimitFrom(headers http.Header) *RateLimit {
+	limit, err := strconv.Atoi(headers.Get("X-RateLimit-Limit"))
+	if err != nil {
+		return nil
+	}
+	remaining, err := strconv.Atoi(headers.Get("X-RateLimit-Remaining"))
+	if err != nil {
+		return nil
+	}
+	return &RateLimit{Limit: limit, Remaining: remaining}
 }
 
 // Claim claims jobs for a worker.
 func (r *JobsResource) Claim(ctx context.Context, req *ClaimJobsRequest) (*ClaimJobsResponse, error) {
-	var result ClaimJobsResponse
-	if err := r.base.Post(ctx, "/api/v1/jobs/claim", req, &result); err != nil {
+	resp, err := r.base.transport.Do(ctx, &httpx.Request{
+		Method: http.MethodPost,
+		Path:   "/api/v1/jobs/claim",
+		Body:   req,
+	})
+	if err != nil {
 		return nil, err
 	}
+	var result ClaimJobsResponse
+	if err := decodeResponse(resp, &result); err != nil {
+		return nil, err
+	}
+	result.RateLimit = rateLimitFrom(resp.Headers)
 	return &result, nil
 }
 
@@ -522,7 +588,11 @@ type CompleteJobRequest struct {
 // Complete marks a job as completed. The call is retried on transient failures
 // (see Base.PostAck): it is lease-fenced, so a repeat cannot complete twice.
 func (r *JobsResource) Complete(ctx context.Context, id string, req *CompleteJobRequest) error {
-	return r.base.PostAck(ctx, fmt.Sprintf("/api/v1/jobs/%s/complete", id), req, nil)
+	path, err := jobPath("/api/v1/jobs/%s/complete", id)
+	if err != nil {
+		return err
+	}
+	return r.base.PostAck(ctx, path, req, nil)
 }
 
 // FailJobRequest is the request to fail a job.
@@ -600,7 +670,11 @@ func (r *JobsResource) FailWithResponse(ctx context.Context, id string, req *Fai
 	body.Error = CoerceFailureMessage(body.Error)
 
 	var result FailJobResponse
-	if err := r.base.PostAck(ctx, fmt.Sprintf("/api/v1/jobs/%s/fail", id), &body, &result); err != nil {
+	path, err := jobPath("/api/v1/jobs/%s/fail", id)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.PostAck(ctx, path, &body, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -621,13 +695,19 @@ type HeartbeatRequest struct {
 // Heartbeat sends a heartbeat for a job to extend its lease. It is retried on
 // transient failures (see Base.PostAck).
 func (r *JobsResource) Heartbeat(ctx context.Context, id string, req *HeartbeatRequest) error {
-	return r.base.PostAck(ctx, fmt.Sprintf("/api/v1/jobs/%s/heartbeat", id), req, nil)
+	path, err := jobPath("/api/v1/jobs/%s/heartbeat", id)
+	if err != nil {
+		return err
+	}
+	return r.base.PostAck(ctx, path, req, nil)
 }
 
 // RenewLeaseRequest is the request to renew a job's lease.
 type RenewLeaseRequest struct {
-	WorkerID         string `json:"worker_id"`
-	LeaseDurationSec int    `json:"lease_duration_secs,omitempty"`
+	WorkerID string `json:"worker_id"`
+	// LeaseDurationSec is the new length of the lease, 5-3600. 0 keeps the length
+	// the lease was granted with.
+	LeaseDurationSec int `json:"lease_duration_secs,omitempty"`
 	// LeaseID is the lease fencing token from the claimed job
 	// (ClaimedJob.LeaseID). It is required: RenewLease sends a job heartbeat,
 	// which the API answers with 422 VALIDATION_ERROR without it. It is a
@@ -643,13 +723,19 @@ type RenewLeaseResponse struct {
 
 // RenewLease extends the lease on a job.
 func (r *JobsResource) RenewLease(ctx context.Context, id string, req *RenewLeaseRequest) (*RenewLeaseResponse, error) {
-	var result RenewLeaseResponse
-	hbReq := &HeartbeatRequest{
-		WorkerID:         req.WorkerID,
-		LeaseDurationSec: &req.LeaseDurationSec,
-		LeaseID:          req.LeaseID,
+	if req == nil {
+		req = &RenewLeaseRequest{}
 	}
-	if err := r.base.PostAck(ctx, fmt.Sprintf("/api/v1/jobs/%s/heartbeat", id), hbReq, &result); err != nil {
+	var result RenewLeaseResponse
+	hbReq := &HeartbeatRequest{WorkerID: req.WorkerID, LeaseID: req.LeaseID}
+	if req.LeaseDurationSec != 0 {
+		hbReq.LeaseDurationSec = &req.LeaseDurationSec
+	}
+	path, err := jobPath("/api/v1/jobs/%s/heartbeat", id)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.base.PostAck(ctx, path, hbReq, &result); err != nil {
 		return nil, err
 	}
 	result.Success = true
@@ -737,9 +823,13 @@ func (r *DLQResource) ListPage(ctx context.Context, params *ListDLQParams) (*Job
 }
 
 // RetryDLQRequest is the request to retry DLQ jobs.
+//
+// With JobIDs, exactly these jobs are retried. A nil JobIDs means "not given": the
+// jobs of QueueName, or without one of every queue. An empty list that is not nil
+// retries nothing.
 type RetryDLQRequest struct {
 	QueueName *string  `json:"queue_name,omitempty"`
-	JobIDs    []string `json:"job_ids,omitempty"`
+	JobIDs    []string `json:"job_ids,omitzero"`
 	// Limit caps how many jobs one call retries. The API default and max are
 	// 100; without this field every call uses that default.
 	Limit *int `json:"limit,omitempty"`

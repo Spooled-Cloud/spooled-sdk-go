@@ -19,6 +19,7 @@ import (
 
 	"github.com/spooled-cloud/spooled-sdk-go/spooled"
 	spooledgrpc "github.com/spooled-cloud/spooled-sdk-go/spooled/grpc"
+	"github.com/spooled-cloud/spooled-sdk-go/spooled/realtime"
 	"github.com/spooled-cloud/spooled-sdk-go/spooled/resources"
 )
 
@@ -978,8 +979,9 @@ func testJobFailureAndRetry(client *spooled.Client) {
 		time.Sleep(100 * time.Millisecond)
 
 		retried, _ := client.Jobs().Get(ctx, jobResp.ID)
-		assertTrue(retried.Status == "pending" || retried.Status == "processing",
-			"job should be retried")
+		// "scheduled" while it waits out the backoff
+		assertTrue(retried.Status == "pending" || retried.Status == "scheduled" || retried.Status == "processing",
+			fmt.Sprintf("job should be retried, its status is %q", retried.Status))
 		assertTrue(retried.RetryCount > 0, "retry count should increase")
 
 		client.Jobs().Cancel(ctx, jobResp.ID)
@@ -1107,11 +1109,7 @@ func testQueues(client *spooled.Client) {
 
 	r.Run("Get queue by name", func() {
 		queue, err := client.Queues().Get(ctx, queueName)
-		if err != nil {
-			// Queue might not exist yet or was deleted
-			log(fmt.Sprintf("Get queue failed (may be timing): %v", err))
-			return
-		}
+		assertNoError(err)
 		assertEqual(queue.QueueName, queueName, "queue name should match")
 	})
 
@@ -1216,11 +1214,7 @@ func testWorkers(client *spooled.Client) {
 
 	r.Run("Deregister worker", func() {
 		err := client.Workers().Deregister(ctx, workerID)
-		if err != nil {
-			// Deregister endpoint may not be available (405 in some environments)
-			log(fmt.Sprintf("Deregister failed (may not be supported): %v", err))
-			return
-		}
+		assertNoError(err)
 		log(fmt.Sprintf("Deregistered worker: %s", workerID))
 	})
 }
@@ -1319,11 +1313,7 @@ func testSchedules(client *spooled.Client) {
 			Timezone:        &tz,
 			PayloadTemplate: map[string]interface{}{"scheduled": true},
 		})
-		if err != nil {
-			// Schedule API might not be available or have different requirements
-			log(fmt.Sprintf("Schedule creation failed: %v", err))
-			return
-		}
+		assertNoError(err)
 		assertNotEmpty(schedule.ID, "schedule ID should exist")
 		scheduleID = schedule.ID
 		log(fmt.Sprintf("Created schedule: %s", scheduleID))
@@ -1331,17 +1321,13 @@ func testSchedules(client *spooled.Client) {
 
 	r.Run("List schedules", func() {
 		schedules, err := client.Schedules().List(ctx, nil)
-		if err != nil {
-			log(fmt.Sprintf("List schedules failed: %v", err))
-			return
-		}
+		assertNoError(err)
 		log(fmt.Sprintf("Found %d schedules", len(schedules)))
 	})
 
 	r.Run("Get schedule by ID", func() {
 		if scheduleID == "" {
-			log("Skip - no schedule created")
-			return
+			panic("no schedule was created")
 		}
 		schedule, err := client.Schedules().Get(ctx, scheduleID)
 		assertNoError(err)
@@ -1350,22 +1336,19 @@ func testSchedules(client *spooled.Client) {
 
 	r.Run("Update schedule", func() {
 		if scheduleID == "" {
-			log("Skip - no schedule created")
-			return
+			panic("no schedule was created")
 		}
 		newCron := "*/30 * * * *" // Every 30 minutes
 		schedule, err := client.Schedules().Update(ctx, scheduleID, &resources.UpdateScheduleRequest{
 			CronExpression: &newCron,
 		})
-		if err == nil {
-			log(fmt.Sprintf("Updated schedule cron: %s", schedule.CronExpression))
-		}
+		assertNoError(err)
+		assertEqual(schedule.CronExpression, newCron, "cron expression should be updated")
 	})
 
 	r.Run("Schedule has next run time", func() {
 		if scheduleID == "" {
-			log("Skip - no schedule created")
-			return
+			panic("no schedule was created")
 		}
 		schedule, err := client.Schedules().Get(ctx, scheduleID)
 		assertNoError(err)
@@ -1374,8 +1357,7 @@ func testSchedules(client *spooled.Client) {
 
 	r.Run("Pause schedule", func() {
 		if scheduleID == "" {
-			log("Skip - no schedule created")
-			return
+			panic("no schedule was created")
 		}
 		schedule, err := client.Schedules().Pause(ctx, scheduleID)
 		assertNoError(err)
@@ -1384,8 +1366,7 @@ func testSchedules(client *spooled.Client) {
 
 	r.Run("Resume schedule", func() {
 		if scheduleID == "" {
-			log("Skip - no schedule created")
-			return
+			panic("no schedule was created")
 		}
 		schedule, err := client.Schedules().Resume(ctx, scheduleID)
 		assertNoError(err)
@@ -1394,33 +1375,29 @@ func testSchedules(client *spooled.Client) {
 
 	r.Run("Trigger schedule manually", func() {
 		if scheduleID == "" {
-			log("Skip - no schedule created")
-			return
+			panic("no schedule was created")
 		}
 		result, err := client.Schedules().Trigger(ctx, scheduleID)
-		if err == nil {
-			assertNotEmpty(result.JobID, "job ID")
-			log(fmt.Sprintf("Triggered schedule, job: %s", result.JobID))
-			// Cleanup triggered job
-			client.Jobs().Cancel(ctx, result.JobID)
-		}
+		assertNoError(err)
+		assertNotEmpty(result.JobID, "job ID")
+		log(fmt.Sprintf("Triggered schedule, job: %s", result.JobID))
+		// Cleanup triggered job
+		client.Jobs().Cancel(ctx, result.JobID)
 	})
 
 	r.Run("Get schedule execution history", func() {
 		if scheduleID == "" {
-			log("Skip - no schedule created")
-			return
+			panic("no schedule was created")
 		}
 		history, err := client.Schedules().History(ctx, scheduleID, nil)
-		if err == nil {
-			log(fmt.Sprintf("Schedule has %d executions", len(history)))
-		}
+		assertNoError(err)
+		assertTrue(len(history) > 0, "the manual trigger should be in the history")
+		log(fmt.Sprintf("Schedule has %d executions", len(history)))
 	})
 
 	r.Run("Delete schedule", func() {
 		if scheduleID == "" {
-			log("Skip - no schedule created")
-			return
+			panic("no schedule was created")
 		}
 		err := client.Schedules().Delete(ctx, scheduleID)
 		assertNoError(err)
@@ -1714,8 +1691,110 @@ func testRealtime(client *spooled.Client) {
 		}
 	})
 
-	r.Skip("WebSocket connection", "requires async handling")
-	r.Skip("SSE event subscription", "requires async handling")
+	ctx := context.Background()
+	queueName := fmt.Sprintf("%s-realtime", testPrefix)
+	createAndExpect := func(events <-chan string, queue string) {
+		created, err := client.Jobs().Create(ctx, &resources.CreateJobRequest{QueueName: queue, Payload: map[string]any{"realtime": true}})
+		assertNoError(err)
+		defer client.Jobs().Cancel(ctx, created.ID)
+		deadline := time.After(15 * time.Second)
+		for {
+			select {
+			case id := <-events:
+				if id == created.ID {
+					return
+				}
+				panic(fmt.Sprintf("event of job %s, which the filter should hold back", id))
+			case <-deadline:
+				panic("no job.created event within 15s")
+			}
+		}
+	}
+
+	r.Run("WebSocket delivers the events of a subscription", func() {
+		ws := client.Realtime()
+		events := make(chan string, 100)
+		ws.OnJobEvent(realtime.EventJobCreated, func(e *realtime.JobEvent) { events <- e.JobID })
+		// The server sends a ping when it has begun to listen for events, a moment
+		// after the connection is up. What happens before that is not delivered.
+		listening := make(chan struct{}, 100)
+		ws.OnEvent(func(e *realtime.Event) {
+			if e.Type == realtime.EventPing {
+				listening <- struct{}{}
+			}
+		})
+		connect := func() {
+			assertNoError(ws.Connect())
+			select {
+			case <-listening:
+			case <-time.After(15 * time.Second):
+				panic("no ping within 15s")
+			}
+		}
+		assertNoError(ws.Subscribe(realtime.SubscriptionFilter{QueueName: queueName}))
+		connect()
+		defer ws.Disconnect()
+		other, err := client.Jobs().Create(ctx, &resources.CreateJobRequest{QueueName: queueName + "-other", Payload: map[string]any{}})
+		assertNoError(err)
+		defer client.Jobs().Cancel(ctx, other.ID)
+		createAndExpect(events, queueName)
+
+		// Off and on again: one connection, the same subscription.
+		assertNoError(ws.Disconnect())
+		assertEqual(ws.State(), realtime.StateDisconnected, "state after Disconnect")
+		connect()
+		createAndExpect(events, queueName)
+	})
+
+	r.Run("SSE delivers the events of a filter", func() {
+		sse := client.RealtimeSSE()
+		events := make(chan string, 100)
+		sse.OnJobEvent(realtime.EventJobCreated, func(e *realtime.JobEvent) { events <- e.JobID })
+		assertNoError(sse.ConnectWithFilter(&realtime.SubscriptionFilter{QueueName: queueName, Events: []string{string(realtime.EventJobCreated)}}))
+		defer sse.Disconnect()
+		time.Sleep(time.Second) // the stream has no ping that says "listening"
+		createAndExpect(events, queueName)
+	})
+
+	r.Run("SSE follows one job until it has ended", func() {
+		created, err := client.Jobs().Create(ctx, &resources.CreateJobRequest{QueueName: queueName, Payload: map[string]any{}})
+		assertNoError(err)
+		sse := client.RealtimeSSE()
+		statuses := make(chan string, 100)
+		sse.OnJobEvent(realtime.EventJobStatusChanged, func(e *realtime.JobEvent) { statuses <- e.Status })
+		assertNoError(sse.ConnectToJob(created.ID))
+		defer sse.Disconnect()
+		wait := func(want string) {
+			select {
+			case got := <-statuses:
+				assertEqual(got, want, "job status")
+			case <-time.After(15 * time.Second):
+				panic("no status " + want + " within 15s")
+			}
+		}
+		wait("pending")
+		assertNoError(client.Jobs().Cancel(ctx, created.ID))
+		wait("cancelled")
+		for i := 0; sse.State() != realtime.StateDisconnected; i++ {
+			assertTrue(i < 100, "the client should disconnect when the job has ended")
+			time.Sleep(50 * time.Millisecond)
+		}
+	})
+
+	r.Run("SSE sends the counts of a queue", func() {
+		sse := client.RealtimeSSE()
+		stats := make(chan *realtime.QueueEvent, 10)
+		sse.OnQueueEvent(realtime.EventQueueStats, func(e *realtime.QueueEvent) { stats <- e })
+		assertNoError(sse.ConnectToQueue(queueName))
+		defer sse.Disconnect()
+		select {
+		case e := <-stats:
+			assertEqual(e.QueueName, queueName, "queue name")
+			assertTrue(!e.Timestamp.IsZero(), "timestamp")
+		case <-time.After(20 * time.Second):
+			panic("no queue.stats event within 20s")
+		}
+	})
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

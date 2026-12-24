@@ -7,6 +7,230 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-24
+
+### Upgrading
+
+No exported name or type is gone, and a program that works with 1.7.0 goes on
+working. These are the cases in which it can notice something:
+
+- **Base URL.** One that redirects (`http://` to `https://`, another host) is an
+  error with the code `REDIRECT`: use the address it names.
+- **gRPC with a server of your own.** With `WithBaseURL` or `SPOOLED_BASE_URL` also
+  set `WithGRPCAddress` (or `SPOOLED_GRPC_ADDRESS`), also when the base URL is a
+  proxy in front of Spooled Cloud. A `TLSConfig` turns TLS on: remove it, or set
+  `UseTLS` to false, for a server without TLS.
+- **gRPC calls without a deadline** end after 30 seconds (`WithTimeout`). Give a
+  longer call a context with a deadline.
+- **Ids.** One that contains `/`, `\`, `?`, `#`, `%` or a control character is
+  refused before anything is sent.
+- **`Jobs().DLQ().Retry` with `JobIDs: []string{}`** retries nothing. Leave the
+  field nil to retry by queue.
+- **Errors.** A call that you canceled is not a `TimeoutError` any more: ask for
+  `errors.Is(err, context.Canceled)`.
+- **Waiting.** A call waits as long as the server asks for with `Retry-After`, up to
+  `MaxRetries` × `MaxDelay`, and is repeated when a proxy answers 403 or 404 in
+  the place of the API. Give it a context with a deadline if it has to end sooner.
+  `RetryConfig{MaxRetries: -1}` sends the request once; it sent none.
+- **`Start` with a context that ends during the registration** returns when the
+  registration has been answered and the worker deregistered, up to 15 seconds
+  later, not at once.
+- **Worker events.** `job:lease_lost` comes in cases in which nothing came, or
+  `job:completed`: another execution has the job or has settled it, or the lease
+  ran out while the server could not be reached. The handler's context is canceled
+  then. `Stop` can take longer than `ShutdownTimeout` while the result of a
+  finished job cannot be delivered.
+- **Worker options** with which no job was ever claimed are an error of `Start`: no
+  `QueueName`, a `LeaseDuration` outside 5 to 3600 seconds.
+- **Realtime.** A connection that was open once is reconnected without a limit, not
+  up to 10 times: call `Disconnect` when you are done with a client, or set
+  `MaxReconnectAttempts`. After the last `Unsubscribe` no event arrives. The
+  `WorkerID` and `Events` of a WebSocket subscription are applied.
+- **Admin calls.** `UpdateOrganization` with `IsActive: false`, which the server
+  never carried out, is an error. `CreateOrganization` creates the organization with
+  the limits of its plan, also with `CustomLimits`, as before: set them with
+  `UpdateOrganization`. After `CreateAPIKey` with an `ExpiresAt` or a `RateLimit` look at
+  these fields of the answer: nil means that an older server made a key without them.
+- **`Client.GRPC` after `Close`** returns `ErrClientClosed`.
+
+Two things are faster or more persistent only if you ask for it:
+`worker.Options.DrainBacklog` and `realtime.ConnectionOptions.RetryFirstConnect`.
+
+### Fixed
+
+- **Realtime clients went silent after one failed reconnect.** The server ends
+  every stream after a while; when the one attempt after that met an error (a
+  deploy, a short outage), the client gave up for good and no error was
+  returned. Once connected, the SSE and WebSocket clients now reconnect until
+  `Disconnect` is called. When the API refuses the credential for good, they stop
+  and send an `EventError` with the reason. A `Connect` that fails returns the
+  error and stops, as before.
+- **`Disconnect` followed by `Connect` could end the whole process** with
+  `panic: close of closed channel`, or leave a second connection open.
+  `Disconnect` during a connection attempt was undone when the attempt finished.
+  All methods may now be called from any goroutine and from event handlers.
+- `Jobs().RenewLease` with a nil request panicked. It now sends an empty request,
+  which the server refuses, like the other calls.
+- A worker whose `Start` context ended during the registration could stay
+  registered. `Start` now waits up to 10 seconds for the answer and deregisters
+  the worker before it returns the error.
+- A server that is gone without closing the connection is noticed after about a
+  minute, and the client connects again, also when that happens as soon as an SSE
+  stream is open. It stayed `connected` and received nothing.
+- WebSocket: `Subscribe` before `Connect` is remembered instead of failing. After
+  the last `Unsubscribe` no event is delivered (every event of the organization
+  used to arrive). `WorkerID` and `Events` filters work; they were dropped.
+  Unsubscribing a queue no longer ends the subscription of one of its jobs.
+- SSE: a filter for `EventJobStatusChanged` received nothing, because the server
+  calls that event `job.status`. `Connect` on a client that is reconnecting keeps
+  the filter.
+- State changes reach `OnStateChange` in the order they happened.
+- Realtime errors no longer repeat the access token of the connection URL.
+- **A crafted id could change what a request does**: `Jobs().Cancel` with
+  `../queues/orders?delete_jobs=true` asked to delete a queue. An id that is
+  empty, `.` or `..`, or contains `/`, `\`, `?`, `#`, `%` or a control character
+  is refused with a `ValidationError` (code `INVALID_PATH_PARAMETER`) before
+  anything is sent. Queue names may hold any character and are escaped.
+  `Jobs().Get(ctx, "stats")` returned an empty job; it is an error now.
+- **Redirects are not followed.** A redirected `POST` or `DELETE` became a `GET`
+  that reported success, and the admin key and webhook token went to the other
+  host. The call now fails with code `REDIRECT` and names the address: correct
+  the base URL.
+- **`RetryConfig{MaxRetries: -1}` sent no request at all** and reported success.
+  A negative value means no retries.
+- `Retry-After` is honored on 429 and 503, also when it is longer than
+  `MaxDelay`. When the server asks for more than all retries together may wait
+  (`MaxRetries` × `MaxDelay`), the error comes at once.
+- Timeouts and cancellations have the right error: `WithTimeout` running out is
+  still a `NetworkError`, which wraps a `TimeoutError` now; a canceled call returns
+  an error that wraps `context.Canceled` and is not retryable (it was a
+  `TimeoutError`).
+- A deadline that passes between two retries returns the server's last error
+  together with `context.DeadlineExceeded`, not the deadline alone.
+- **A proxy's answer while the backend restarts was taken for the API's.** An
+  answer comes from the API when it has the header `X-Api-Version`, or a body with
+  a `code` and a `message`. A 403 or 404 of anybody else is repeated like a 503
+  and `IsRetryable` (it stays an `AuthorizationError` or a `NotFoundError`). A web
+  page with status 200 is an error; `Complete` and `Fail` reported success for it.
+  The worker goes on sending the result, and concludes nothing about the job.
+- The circuit breaker counts outages only: not a 429, not a call the caller gave
+  up. A call that met a 503 before its deadline counts, it did not before.
+- `IsRetryable` looks through wrapped errors, and `errors.Is(err,
+  spooled.ErrCircuitOpen)` works.
+- Retry delays with jitter stay under `MaxDelay`.
+- When a token refresh fails, the requests that waited for it are not repeated
+  with the refused token.
+- **`Jobs().DLQ().Retry` with an empty `JobIDs` list retried up to 100 jobs of
+  every queue**, because the empty list was not sent. It retries nothing now; a
+  nil list still means "not given".
+- One row whose metadata or settings are not a JSON object made a whole list
+  unreadable. The field is nil then (`Workflow.RawMetadata` has the value).
+- `Schedules().List` lets the server filter and page. Schedules past the newest
+  500 could not be reached. Servers before 0.1.121 cannot do that; for them it
+  filters the newest 500 itself, as before.
+- `Jobs().RenewLease` without a length was always refused. It keeps the length of
+  the lease now.
+- `Admin().UpdateOrganization` with `IsActive: false` reported success and did
+  nothing. It is an error now, before anything is sent, and matches
+  `spooled.ErrUnsupported`.
+- Where the server leaves out one part of a request, the answer shows it, and the
+  comments say so: another `Name` in `Admin().UpdateOrganization`, another
+  `QueueName` in `Schedules().Update`, and an `ExpiresAt` or `RateLimit` in
+  `Admin().CreateAPIKey` on an older server, which makes a permanent key.
+  `CreateAPIKeyResponse` has the new field `RateLimit`; it and `ExpiresAt` are nil
+  when the server did not apply them.
+- `Client.Realtime` and `RealtimeSSE` use the access token the REST calls renewed,
+  not the one the client was created with.
+- `SpooledWorker.Start` after `Stop` returned nil and did nothing; it starts the
+  worker again. `Stop` during `Start` ends the worker also when it had not begun
+  yet.
+- gRPC: a `TLSConfig` turns TLS on. It was ignored on every port but 443, and the
+  API key went out in clear text. A client with a base URL of its own and no gRPC
+  address gets an error instead of sending its key to Spooled Cloud, and so does
+  one with just an access token, which the gRPC API does not accept.
+- gRPC: a unary call without a deadline ends after `WithTimeout` (30 seconds by
+  default); it could wait for ever. `GRPCOptions.Timeout` had no effect and now
+  limits one attempt to connect. `Client.GRPC` after `Close` returns
+  `ErrClientClosed` instead of opening a connection nobody closes. Unix sockets
+  use plaintext.
+- **`Worker.Stop` from an event callback never returned** (`worker:error`,
+  `job:claimed`, `worker:heartbeat`), and neither did any later `Stop`. During
+  `Start` it did nothing: the worker started afterwards and took jobs. Now
+  `Start` returns an error and the worker is deregistered.
+- **Jobs of a claim that `Stop` cut off stayed leased** until the lease ended and
+  lost a retry, or were dead-lettered without having run. A claim in flight may
+  finish now, and its jobs are run.
+- **An outage of a few seconds threw finished work away.** A `complete` or `fail`
+  the server does not take is sent again while the lease lasts (at least for 60
+  seconds), and the lease is renewed meanwhile.
+- **A handler ran on after its job had been given to another worker**, because
+  the server answers 404 once the job is back in the queue. The worker now
+  treats that as a lost lease: it cancels the handler's context and emits
+  `job:lease_lost`. It does the same when the lease has run out and no renewal was
+  answered; one that is on its way still gets its 15 seconds, so a slow server
+  costs no handler.
+- A job has one end: at most one of `job:completed`, `job:failed` and
+  `job:lease_lost` is emitted for an execution.
+- A result the server cannot store (not encodable as JSON, too large) fails the
+  job with that reason. It was dropped, and the handler run again and again.
+- A `fail` whose answer was lost is reported as `job:failed`, not as an error. A
+  `complete` answered with "Job is already completed" or "already deadletter" is
+  reported as `job:lease_lost` unless an earlier attempt of the same call may have
+  reached the server: another execution settled the job.
+- A worker with leases of more than four minutes was shown as offline: its
+  heartbeat followed the lease. It now follows the interval the server asks for.
+- `HeartbeatFraction` is limited to 0.9; from 1 on every lease ended before its
+  renewal. `Start` refuses a negative `Concurrency` or `PollInterval` (the latter
+  panicked), a `LeaseDuration` outside 5 to 3600 seconds, with which every claim
+  fails, and an empty `QueueName`.
+- A job that ends while its lease is being renewed no longer emits a
+  `worker:error`. Two executions of the same job in one worker are both given
+  back when the shutdown timeout expires.
+
+### Changed
+
+- `ConnectionOptions.MaxReconnectAttempts` has no limit by default (it was 10). A
+  positive value is honored as before.
+- Realtime handlers run one at a time.
+- The module graph no longer contains `oapi-codegen/runtime` and what it needs;
+  nothing in the SDK used it.
+- Newer dependencies, which every program that builds the SDK gets:
+  `google.golang.org/grpc` 1.86.0, `github.com/coder/websocket` 1.8.17,
+  `golang.org/x/net` 0.65.0, `x/sys` 0.51.0, `x/text` 0.45.0 and a newer
+  `google.golang.org/genproto/googleapis/rpc`. x/net 0.64.0 fixes GO-2026-7051 and
+  GO-2026-7052. The Go version needed is the same, 1.26.
+- Documentation: `WithRetry` and `WithCircuitBreaker` replace the whole default, so
+  a config with only some fields set turns jitter, retries or the breaker off.
+  README and examples change a copy of `DefaultRetryConfig()` instead.
+
+### Added
+
+- `DrainBacklog` in `worker.Options` and `SpooledWorkerOptions`: the worker claims
+  the next jobs of a backlog as soon as a slot is free, not once per
+  `PollInterval`, while at least half of the rate limit is left and no claim was
+  answered with 429 in the last 30 seconds.
+- `ConnectionOptions.RetryFirstConnect` makes the realtime clients go on trying in
+  the background when the first `Connect` has failed.
+- `SSEClient.ConnectToJob` and `ConnectToQueue`; job counts in `QueueEvent`,
+  `Status` and `CurrentJobID` in `WorkerEvent`; `ConnectionOptions.TokenSource`.
+- `SpooledWorkerOptions`: `OnEvent`, `WorkerID`, `Logger`, `Debug`. Its jobs have
+  `TimeoutSeconds` and `Status`. `JobContext.TimeoutSeconds`.
+- `Jobs().GetStatsForQueue`, `Billing().CreateCheckoutSession`,
+  `Auth().CompleteSignup`, `Organizations().StartBillingEmailVerification` and
+  `VerifyBillingEmail`, `Ingest().ListDeliveriesPage`.
+- `UpdateAPIKeyRequest.ClearQueues`, `UpdateOrganizationRequest.ClearSettings` and
+  `AdminUpdateOrganizationRequest.ClearCustomLimits` send the empty value, which
+  an empty list or map never did.
+- Request fields: `WorkflowJobDefinition.ExpiresAt`,
+  `UpdateQueueConfigRequest.Settings`, `StartEmailLoginRequest.TurnstileToken`,
+  gRPC `EnqueueRequest.Tags`.
+- Response fields the SDK dropped: `QueueStats.DeadletterJobs`,
+  `JobSummaryStats.Scheduled`, `HealthResponse.GRPC`, `Scheduler` and `Version`,
+  `MeResponse.Organization`, `CreateAPIKeyResponse.RateLimit`, `APIKey.IsSystem`,
+  `ScheduleRun.JobStatus`, `VerifyEmailResponse.UnverifiedOrgExists`, the usage
+  figures of the admin organization calls, `APIError.RetryAfter`.
+- gRPC: `ClientOptions.CallTimeout`, `WorkerHeartbeatWithResponse`.
+
 ## [1.7.0] - 2026-11-16
 
 Fixes from testing the published 1.6.0 against production, plus two additions:
@@ -886,9 +1110,7 @@ fields several of these now read.
 
 - Use fake test keys to avoid GitHub push protection false positives
 
-## [Unreleased]
-
-### Planned
+## Planned
 
 - Batch operations optimization
 - Streaming job results
@@ -916,4 +1138,4 @@ fields several of these now read.
 [1.0.3]: https://github.com/spooled-cloud/spooled-sdk-go/releases/tag/v1.0.3
 [1.0.2]: https://github.com/spooled-cloud/spooled-sdk-go/releases/tag/v1.0.2
 [1.0.0]: https://github.com/spooled-cloud/spooled-sdk-go/releases/tag/v1.0.0
-[Unreleased]: https://github.com/spooled-cloud/spooled-sdk-go/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/spooled-cloud/spooled-sdk-go/compare/v1.8.0...HEAD

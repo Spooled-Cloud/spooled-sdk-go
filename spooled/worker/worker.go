@@ -2,8 +2,10 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"runtime/debug"
 	"strings"
@@ -29,14 +31,36 @@ const (
 )
 
 const (
-	// ackTimeout bounds one complete/fail acknowledgement including the
-	// transport's retries on network errors, timeouts and 5xx. It must outlast
-	// the retry backoff, or the retries the transport is configured for never run.
+	// ackTimeout is how long the worker goes on sending a complete or fail that
+	// the server does not take. A longer lease extends it, a lost lease ends it.
 	ackTimeout = 60 * time.Second
+	// ackRetryDelay and maxAckRetryDelay space out these tries. Each of them has
+	// the transport's own retries inside.
+	ackRetryDelay    = time.Second
+	maxAckRetryDelay = 5 * time.Second
+	// shutdownAckTimeout is how long new tries are made when the shutdown timeout has
+	// expired. One that is under way then may finish, for up to ackTimeout.
+	shutdownAckTimeout = 10 * time.Second
 	// renewTimeout bounds one lease renewal or worker heartbeat including retries.
 	renewTimeout = 15 * time.Second
+	// minRenewPause spaces out renewals that fail.
+	minRenewPause = time.Second
+	// throttlePause is how long a worker with DrainBacklog goes back to polling at its
+	// interval after a claim was answered with 429.
+	throttlePause = 30 * time.Second
+	// stopGrace is how long Stop lets a request in flight finish whose answer it
+	// needs: a claim (its jobs are leased to this worker) or the registration.
+	stopGrace = 10 * time.Second
 	// maxClaimBatch is the largest limit POST /jobs/claim accepts.
 	maxClaimBatch = 100
+	// minLeaseSecs and maxLeaseSecs are the lease lengths POST /jobs/claim accepts.
+	minLeaseSecs = 5
+	maxLeaseSecs = 3600
+	// maxHeartbeatFraction leaves time for a renewal before the lease ends.
+	maxHeartbeatFraction = 0.9
+	// maxWorkerHeartbeat keeps a worker online: the server marks one offline after
+	// two minutes without a sign of life.
+	maxWorkerHeartbeat = 45 * time.Second
 )
 
 // activeJob tracks an in-progress job.
@@ -50,11 +74,13 @@ type activeJob struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	startTime      time.Time
-	heartbeat      *time.Ticker
-	leaseLost      atomic.Bool
+	// leaseEnd is when the lease ends at the earliest unless it is renewed, by this
+	// machine's monotonic clock (nanoseconds since startTime).
+	leaseEnd atomic.Int64
 	// settled is claimed by exactly one of: the handler's own complete/fail, the
-	// job-timeout path, or the shutdown-timeout path. Whoever claims it sends the
-	// acknowledgement; everyone else stays silent so a job is never settled twice.
+	// job-timeout path, the shutdown-timeout path, or a renewal that finds the lease
+	// lost. Whoever claims it says how the job ended, to the server and in the one
+	// final event (completed, failed or lease_lost). Everyone else stays silent.
 	settled atomic.Bool
 	// settleDone is closed when the claimant's acknowledgement has finished, so
 	// shutdown can wait for an ack that is already in flight before it
@@ -68,6 +94,21 @@ type activeJob struct {
 	// must never be looked up again by job ID because a later execution of the
 	// same job may already hold a different lease.
 	leaseID *string
+}
+
+// extendLease notes that a request sent at that time was granted a lease.
+//
+// The server counts the lease from some moment between the request and the answer.
+// Counted from the answer, the worker would believe in a lease that has ended when
+// the request was fast and the answer slow, and renew it too late. Counted from the
+// request, it is early at most, and only asks the server sooner than needed.
+func (aj *activeJob) extendLease(sent time.Time, length time.Duration) {
+	aj.leaseEnd.Store(int64(sent.Sub(aj.startTime) + length))
+}
+
+// leaseLeft returns how long the lease lasts at least, negative when it may be over.
+func (aj *activeJob) leaseLeft() time.Duration {
+	return time.Duration(aj.leaseEnd.Load()) - time.Since(aj.startTime)
 }
 
 // beginSettle claims the right to acknowledge this job.
@@ -96,12 +137,16 @@ type Worker struct {
 	workerID string
 	handler  JobHandler
 
-	activeJobs sync.Map // map[string]*activeJob
+	activeJobs sync.Map // map[*activeJob]struct{}; one job can be active twice, with two leases
 	jobCount   atomic.Int32
 
-	pollTicker      *time.Ticker
-	heartbeatTicker *time.Ticker
+	workerHeartbeat time.Duration
 	eventHandlers   []EventHandler
+	// ackPatience, shutdownAcks and renewPatience are ackTimeout, shutdownAckTimeout
+	// and renewTimeout, except in tests.
+	ackPatience   time.Duration
+	shutdownAcks  time.Duration
+	renewPatience time.Duration
 
 	mu sync.RWMutex
 	// ctx drives claiming. It is canceled the moment shutdown begins (Stop, or
@@ -114,15 +159,23 @@ type Worker struct {
 	// timeout expires and the remaining handlers are aborted.
 	jobsCtx    context.Context
 	jobsCancel context.CancelFunc
+	// ackCtx ends the repeating of acknowledgements. It outlives jobsCtx by
+	// shutdownAckTimeout.
+	ackCtx    context.Context
+	ackCancel context.CancelFunc
 	// hbCtx drives the worker heartbeat, which keeps running while jobs drain so
 	// the scheduler does not mark a busy, shutting-down worker offline.
 	hbCtx    context.Context
 	hbCancel context.CancelFunc
 
+	unwatch  func() bool    // stops waiting for the end of the context given to Start
 	pollWG   sync.WaitGroup // the poll loop
 	hbWG     sync.WaitGroup // the worker heartbeat loop
 	jobWG    sync.WaitGroup // running job goroutines
 	stopDone chan struct{}  // closed when a shutdown in progress has finished
+
+	slotFree    chan struct{} // holds a value when a job has ended since the last poll
+	throttledAt time.Time     // the last claim answered with 429; used by the poll loop only
 }
 
 // NewWorker creates a new REST polling worker.
@@ -138,9 +191,10 @@ func NewWorker(jobs *resources.JobsResource, workers *resources.WorkersResource,
 	if opts.LeaseDuration == 0 {
 		opts.LeaseDuration = defaults.LeaseDuration
 	}
-	if opts.HeartbeatFraction == 0 {
+	if !(opts.HeartbeatFraction > 0) { // also NaN
 		opts.HeartbeatFraction = defaults.HeartbeatFraction
 	}
+	opts.HeartbeatFraction = min(opts.HeartbeatFraction, maxHeartbeatFraction)
 	if opts.ShutdownTimeout == 0 {
 		opts.ShutdownTimeout = defaults.ShutdownTimeout
 	}
@@ -163,6 +217,11 @@ func NewWorker(jobs *resources.JobsResource, workers *resources.WorkersResource,
 		jobs:    jobs,
 		workers: workers,
 		opts:    opts,
+
+		ackPatience:   ackTimeout,
+		shutdownAcks:  shutdownAckTimeout,
+		renewPatience: renewTimeout,
+		slotFree:      make(chan struct{}, 1),
 	}
 	w.state.Store(StateIdle)
 
@@ -176,10 +235,29 @@ func (w *Worker) Process(handler JobHandler) {
 	w.handler = handler
 }
 
+// checkOptions refuses options with which the worker would register and then never
+// run a job, because the API refuses every claim or there is nothing to wait for.
+func (w *Worker) checkOptions() error {
+	switch o := w.opts; {
+	case o.QueueName == "":
+		return errors.New("worker option QueueName is required")
+	case o.Concurrency < 0:
+		return fmt.Errorf("worker option Concurrency must be positive, got %d", o.Concurrency)
+	case o.PollInterval < 0:
+		return fmt.Errorf("worker option PollInterval must be positive, got %v", o.PollInterval)
+	case o.LeaseDuration < minLeaseSecs || o.LeaseDuration > maxLeaseSecs:
+		return fmt.Errorf("worker option LeaseDuration must be %d to %d seconds, got %d", minLeaseSecs, maxLeaseSecs, o.LeaseDuration)
+	}
+	return nil
+}
+
+// errStoppedWhileStarting is what Start returns when Stop ended it.
+var errStoppedWhileStarting = errors.New("the worker was stopped before it had started")
+
 // Start registers the worker and starts claiming jobs. It returns once the
 // worker is running.
 //
-// Cancelling ctx shuts the worker down exactly like Stop: it stops claiming,
+// Cancelling ctx shuts the worker down like Stop: it stops claiming,
 // lets running handlers finish for up to Options.ShutdownTimeout, acknowledges
 // them, and deregisters. Handlers are not canceled while they drain, so wait for
 // that to finish with Stop (which blocks until it has):
@@ -187,7 +265,12 @@ func (w *Worker) Process(handler JobHandler) {
 //	cancel() // e.g. from a SIGTERM handler
 //	w.Stop() // returns after the drain
 //
-// If registration fails, Start returns the error and may be called again.
+// When ctx ends during the registration, Start waits a few seconds for the
+// answer, deregisters the worker and returns an error that wraps ctx.Err().
+//
+// If registration fails, Start returns the error and may be called again. Options
+// the API would refuse are an error before anything is sent. A worker that was
+// stopped cannot be started again: create a new one.
 func (w *Worker) Start(ctx context.Context) error {
 	w.mu.Lock()
 	if w.handler == nil {
@@ -195,21 +278,91 @@ func (w *Worker) Start(ctx context.Context) error {
 		return fmt.Errorf("no job handler registered; call Process() first")
 	}
 
-	if st := w.state.Load().(State); st != StateIdle && st != StateError {
+	switch w.state.Load().(State) {
+	case StateIdle, StateError:
+	case StateStopped:
+		w.mu.Unlock()
+		return fmt.Errorf("worker already started and stopped; create a new worker")
+	default:
 		w.mu.Unlock()
 		return fmt.Errorf("worker already started")
+	}
+	if err := w.checkOptions(); err != nil {
+		w.mu.Unlock()
+		return err
 	}
 
 	w.state.Store(StateStarting)
 	w.ctx, w.cancel = context.WithCancel(ctx)
-	// Job and heartbeat contexts keep the caller's values but not its
-	// cancellation: ctx ending must start a drain, not kill running handlers.
+	// The other contexts keep the caller's values but not its cancellation: ctx
+	// ending must start a drain, not kill running handlers.
 	detached := context.WithoutCancel(ctx)
 	w.jobsCtx, w.jobsCancel = context.WithCancel(detached)
+	w.ackCtx, w.ackCancel = context.WithCancel(detached)
 	w.hbCtx, w.hbCancel = context.WithCancel(detached)
 	w.mu.Unlock()
 
-	// Register worker with API
+	resp, err := w.register(ctx)
+
+	w.mu.Lock()
+	if w.state.Load().(State) == StateStopping {
+		// Stop was called in the meantime and waits for this.
+		w.mu.Unlock()
+		id := w.opts.WorkerID
+		if err == nil {
+			id = resp.ID
+		}
+		w.deregister(id)
+		w.release()
+		w.state.Store(StateStopped)
+		close(w.stopDone)
+		return errStoppedWhileStarting
+	}
+	if err != nil {
+		w.release()
+		// StateError (not Idle) so State() reports the failure, but Start accepts it
+		// again: a transient 503/429 on register must be retryable.
+		w.state.Store(StateError)
+		w.mu.Unlock()
+		return fmt.Errorf("failed to register worker: %w", err)
+	}
+
+	w.workerID = resp.ID
+	w.workerHeartbeat = w.workerHeartbeatInterval(resp.HeartbeatIntervalSec)
+	w.state.Store(StateRunning)
+	// The loops are counted before anybody can call Stop on a running worker. They
+	// begin once the started event is out.
+	started := make(chan struct{})
+	w.pollWG.Add(1)
+	go w.pollLoop(started)
+	w.hbWG.Add(1)
+	go w.workerHeartbeatLoop(started)
+	w.unwatch = context.AfterFunc(ctx, func() { _ = w.Stop() }) // ctx ending is a shutdown request
+	w.mu.Unlock()
+
+	w.emitUntil(w.ctx, Event{
+		Type:      EventWorkerStarted,
+		Timestamp: time.Now(),
+		Data:      WorkerStartedData{WorkerID: resp.ID, QueueName: w.opts.QueueName},
+	})
+	close(started)
+
+	w.log("Worker started: id=%s queue=%s", resp.ID, w.opts.QueueName)
+	return nil
+}
+
+// register announces the worker to the API. The server registers it when it gets
+// the request, so when Stop is called or ctx ends in the meantime, the request may
+// finish for a moment: only then can the worker be deregistered.
+func (w *Worker) register(ctx context.Context) (*resources.RegisterWorkerResponse, error) {
+	began := time.Now()
+	if ctx.Err() != nil {
+		return nil, ended(ctx, began)
+	}
+	reqCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	defer afterEnd(w.ctx, stopGrace, cancel)() // w.ctx ends with ctx, and by Stop
+
 	concurrency := w.opts.Concurrency
 	version := w.opts.Version
 	workerType := w.opts.WorkerType
@@ -225,8 +378,7 @@ func (w *Worker) Start(ctx context.Context) error {
 	if w.opts.WorkerID != "" {
 		workerIDPtr = &w.opts.WorkerID
 	}
-
-	resp, err := w.workers.Register(ctx, &resources.RegisterWorkerRequest{
+	resp, err := w.workers.Register(reqCtx, &resources.RegisterWorkerRequest{
 		WorkerID:       workerIDPtr,
 		QueueName:      w.opts.QueueName,
 		Hostname:       w.opts.Hostname,
@@ -235,54 +387,50 @@ func (w *Worker) Start(ctx context.Context) error {
 		WorkerType:     &workerType,
 		Metadata:       metadata,
 	})
-	if err != nil {
-		w.cancel()
-		w.jobsCancel()
-		w.hbCancel()
-		// StateError (not Idle) so State() reports the failure, but Start accepts it
-		// again: a transient 503/429 on register must be retryable.
-		w.state.Store(StateError)
-		return fmt.Errorf("failed to register worker: %w", err)
+	if ctx.Err() == nil {
+		return resp, err
 	}
-
-	// The tickers exist before the worker is marked running, so a Stop racing
-	// with Start never sees a half-built worker.
-	w.pollTicker = time.NewTicker(w.opts.PollInterval)
-	w.heartbeatTicker = time.NewTicker(w.heartbeatInterval())
-
-	w.mu.Lock()
-	w.workerID = resp.ID
-	w.state.Store(StateRunning)
-	w.mu.Unlock()
-
-	w.emit(Event{
-		Type:      EventWorkerStarted,
-		Timestamp: time.Now(),
-		Data:      WorkerStartedData{WorkerID: w.workerID, QueueName: w.opts.QueueName},
-	})
-
-	// Start polling
-	w.pollWG.Add(1)
-	go w.pollLoop()
-
-	// Start worker heartbeat
-	w.hbWG.Add(1)
-	go w.workerHeartbeatLoop()
-
-	// ctx ending is a shutdown request.
-	go w.watchStartContext(ctx)
-
-	w.log("Worker started: id=%s queue=%s", w.workerID, w.opts.QueueName)
-	return nil
+	id := w.opts.WorkerID
+	if err == nil {
+		id = resp.ID
+	}
+	w.deregister(id)
+	return nil, ended(ctx, began)
 }
 
-// watchStartContext turns the end of the context given to Start into a graceful
-// Stop. It exits quietly when Stop got there first.
-func (w *Worker) watchStartContext(parent context.Context) {
-	<-w.ctx.Done()
-	if parent.Err() != nil {
-		_ = w.Stop()
+// ended is the error of a call that ctx has ended, as the transport reports it.
+func ended(ctx context.Context, began time.Time) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return fmt.Errorf("request canceled: %w", ctx.Err())
 	}
+	return httpx.NewTimeoutError(time.Since(began).Round(time.Millisecond), ctx.Err())
+}
+
+// afterEnd calls stop when grace has passed since ctx ended. The function it
+// returns gives that up.
+func afterEnd(ctx context.Context, grace time.Duration, stop func()) (release func()) {
+	released := make(chan struct{})
+	unwatch := context.AfterFunc(ctx, func() {
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			stop()
+		case <-released:
+		}
+	})
+	return func() {
+		unwatch()
+		close(released)
+	}
+}
+
+// release ends every context of the worker.
+func (w *Worker) release() {
+	w.cancel()
+	w.jobsCancel()
+	w.ackCancel()
+	w.hbCancel()
 }
 
 // Stop gracefully stops the worker and blocks until it has finished.
@@ -293,10 +441,26 @@ func (w *Worker) watchStartContext(parent context.Context) {
 // deregisters, whatever the reason Stop was called. Only handlers still running
 // when the timeout expires are canceled (their JobContext.Context is done) and
 // their jobs failed with "Worker shutdown timeout". The worker is deregistered
-// last. Stop is safe to call more than once and from several goroutines.
+// last.
+//
+// Stop is safe to call more than once, from several goroutines, during Start
+// (which then returns an error) and from an event callback. Called from a job
+// handler, or from the callback of an event of a running job, it waits for that
+// very job: it returns only when the ShutdownTimeout has expired. Start a
+// goroutine for it there.
 func (w *Worker) Stop() error {
 	w.mu.Lock()
 	switch w.state.Load().(State) {
+	case StateStarting:
+		// Start sees the new state when the registration has been answered, and
+		// cleans up.
+		w.state.Store(StateStopping)
+		done := make(chan struct{})
+		w.stopDone = done
+		w.cancel()
+		w.mu.Unlock()
+		<-done
+		return nil
 	case StateRunning:
 		w.state.Store(StateStopping)
 		done := make(chan struct{})
@@ -322,13 +486,12 @@ func (w *Worker) Stop() error {
 
 func (w *Worker) shutdown(workerID string) {
 	w.log("Stopping worker: id=%s", workerID)
+	w.unwatch()
 
-	// 1. Stop claiming. Cancelling ctx ends the poll loop and any claim in flight;
-	// waiting for the loop guarantees no further job can start after this point.
+	// 1. Stop claiming. A claim in flight may finish for a moment, because the jobs
+	// it returns are leased to this worker already. Waiting for the loop guarantees
+	// that no further job can start after this point.
 	w.cancel()
-	if w.pollTicker != nil {
-		w.pollTicker.Stop()
-	}
 	w.pollWG.Wait()
 
 	// 2. Let running handlers finish, with their contexts still live.
@@ -351,22 +514,11 @@ func (w *Worker) shutdown(workerID string) {
 
 	// 3. The worker heartbeat ran during the drain; stop it now.
 	w.hbCancel()
-	if w.heartbeatTicker != nil {
-		w.heartbeatTicker.Stop()
-	}
 	w.hbWG.Wait()
-	w.jobsCancel()
 
-	// 4. Deregister LAST, once every job has been acknowledged. The server
-	// releases whatever the worker still holds, so doing this earlier would put
-	// a job that was about to complete back in the queue.
-	if workerID != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := w.workers.Deregister(ctx, workerID); err != nil {
-			w.log("Failed to deregister worker: %v", err)
-		}
-	}
+	// 4. Deregister LAST, once every job has been acknowledged.
+	w.deregister(workerID)
+	w.release()
 
 	w.state.Store(StateStopped)
 	w.emit(Event{
@@ -374,6 +526,17 @@ func (w *Worker) shutdown(workerID string) {
 		Timestamp: time.Now(),
 		Data:      WorkerStoppedData{WorkerID: workerID, Reason: reason},
 	})
+}
+
+func (w *Worker) deregister(workerID string) {
+	if workerID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := w.workers.Deregister(ctx, workerID); err != nil {
+		w.log("Failed to deregister worker: %v", err)
+	}
 }
 
 // abortRemainingJobs runs when the shutdown timeout expires. It cancels every
@@ -387,8 +550,8 @@ func (w *Worker) abortRemainingJobs() {
 	// done; if it won the race its error, not "Worker shutdown timeout", would be
 	// recorded as the failure.
 	var ours, inFlight []*activeJob
-	w.activeJobs.Range(func(_, value any) bool {
-		aj := value.(*activeJob)
+	w.activeJobs.Range(func(key, _ any) bool {
+		aj := key.(*activeJob)
 		if aj.beginSettle() {
 			ours = append(ours, aj)
 		} else {
@@ -398,6 +561,7 @@ func (w *Worker) abortRemainingJobs() {
 	})
 
 	w.jobsCancel()
+	defer time.AfterFunc(w.shutdownAcks, w.ackCancel).Stop()
 
 	var wg sync.WaitGroup
 	for _, aj := range ours {
@@ -418,10 +582,7 @@ func (w *Worker) abortRemainingJobs() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			select {
-			case <-aj.settleDone:
-			case <-time.After(ackTimeout):
-			}
+			<-aj.settleDone // see acknowledge for how long that can take
 		}()
 	}
 	wg.Wait()
@@ -451,83 +612,98 @@ func (w *Worker) OnEvent(handler EventHandler) {
 	w.eventHandlers = append(w.eventHandlers, handler)
 }
 
-// heartbeatInterval is how often leases and the worker are renewed. It is
-// clamped to one second: LeaseDuration*HeartbeatFraction under a second used to
-// truncate to zero, and time.NewTicker panics on a non-positive interval.
+// heartbeatInterval is how often leases are renewed. It is clamped to one second:
+// LeaseDuration*HeartbeatFraction under a second used to truncate to zero, and
+// time.NewTicker panics on a non-positive interval.
 func (w *Worker) heartbeatInterval() time.Duration {
 	d := time.Duration(float64(w.opts.LeaseDuration) * w.opts.HeartbeatFraction * float64(time.Second))
-	if d < time.Second {
-		d = time.Second
-	}
-	return d
+	return max(d, time.Second)
 }
 
-// jobContext is the parent of every job context.
-func (w *Worker) jobContext() context.Context {
+// workerHeartbeatInterval is how often the worker reports itself: as often as the
+// server asked for at registration. It has nothing to do with the lease; tied to
+// it, a worker with leases of five minutes was shown as offline.
+func (w *Worker) workerHeartbeatInterval(asked int) time.Duration {
+	if asked <= 0 {
+		return min(w.heartbeatInterval(), maxWorkerHeartbeat)
+	}
+	return min(time.Duration(asked)*time.Second, maxWorkerHeartbeat)
+}
+
+// child returns the context field points to, or a plain one for a worker that a
+// unit test built without Start.
+func (w *Worker) child(field *context.Context) context.Context {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	if w.jobsCtx != nil {
-		return w.jobsCtx
+	if *field != nil {
+		return *field
 	}
 	return context.Background()
 }
 
-// heartbeatContext is the context of worker-level heartbeats.
-func (w *Worker) heartbeatContext() context.Context {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	if w.hbCtx != nil {
-		return w.hbCtx
-	}
-	return context.Background()
-}
-
-func (w *Worker) pollLoop() {
+func (w *Worker) pollLoop(started <-chan struct{}) {
 	defer w.pollWG.Done()
+	select {
+	case <-started:
+	case <-w.ctx.Done():
+		return
+	}
+	ticker := time.NewTicker(w.opts.PollInterval)
+	defer ticker.Stop()
 
-	// Do an immediate poll
-	w.poll()
-
+	backlog := false
 	for {
+		more, asked := w.poll()
+		if asked {
+			backlog = more
+		}
+		var slotFree <-chan struct{} // nil: wait for the next tick
+		if backlog && w.opts.DrainBacklog {
+			slotFree = w.slotFree
+		}
 		select {
 		case <-w.ctx.Done():
 			return
-		case <-w.pollTicker.C:
-			w.poll()
+		case <-ticker.C:
+		case <-slotFree:
 		}
 	}
 }
 
-func (w *Worker) poll() {
+// poll claims as many jobs as there are free slots. asked is false when there was
+// none, or nothing to ask for. backlog says that more jobs are probably waiting and
+// that the server has room for another claim: this one was filled, at least half of
+// the rate limit is left, and no claim was refused lately. The limit is shared with
+// everything else that uses the API key.
+func (w *Worker) poll() (backlog, asked bool) {
 	if w.state.Load().(State) != StateRunning || w.ctx.Err() != nil {
-		return
+		return false, false
 	}
 
-	// Check capacity
+	// Check capacity. A job that ends from here on leaves a new value in slotFree.
+	select {
+	case <-w.slotFree:
+	default:
+	}
 	availableSlots := w.opts.Concurrency - int(w.jobCount.Load())
 	if availableSlots <= 0 {
-		return
+		return false, false
 	}
-
-	w.mu.RLock()
-	workerID := w.workerID
-	w.mu.RUnlock()
-
+	workerID := w.WorkerID()
 	if workerID == "" {
-		return
+		return false, false
 	}
 
-	// Claim jobs
-	ctx, cancel := context.WithTimeout(w.ctx, 10*time.Second)
+	// The claim has a context of its own. The jobs the server hands out are leased
+	// from that moment: an answer that nobody reads leaves them waiting for the end
+	// of the lease and costs each a retry. So Stop lets a claim in flight finish.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(w.ctx))
 	defer cancel()
+	defer afterEnd(w.ctx, stopGrace, cancel)()
 
-	limit := availableSlots
-	if limit > maxClaimBatch {
-		// A claim over the API maximum is rejected (422) outright.
-		limit = maxClaimBatch
-	}
+	limit := min(availableSlots, maxClaimBatch) // more is rejected (422) outright
 	leaseDuration := w.opts.LeaseDuration
-
+	sent := time.Now()
 	result, err := w.jobs.Claim(ctx, &resources.ClaimJobsRequest{
 		QueueName:        w.opts.QueueName,
 		WorkerID:         workerID,
@@ -536,43 +712,40 @@ func (w *Worker) poll() {
 	})
 	if err != nil {
 		if w.ctx.Err() != nil {
-			return // shutting down; an aborted claim is not a worker error
+			return false, true // shutting down; an aborted claim is not a worker error
+		}
+		if httpx.IsRateLimitError(err) {
+			w.throttledAt = time.Now()
 		}
 		w.log("Poll failed: %v", err)
-		w.emit(Event{
+		w.emitUntil(w.ctx, Event{
 			Type:      EventWorkerError,
 			Timestamp: time.Now(),
 			Data:      WorkerErrorData{Error: err},
 		})
-		return
+		return false, true
 	}
 
-	// Process claimed jobs. Jobs the claim returned are leased to this worker, so
-	// they are run even if shutdown began while the claim was in flight.
+	// Jobs the claim returned are leased to this worker, so they are run even if
+	// shutdown began while the claim was in flight.
 	for _, job := range result.Jobs {
-		w.processJob(job)
+		w.processJob(job, sent)
 	}
+
+	budget := result.RateLimit
+	return len(result.Jobs) == limit && budget != nil && 2*budget.Remaining >= budget.Limit &&
+		(w.throttledAt.IsZero() || time.Since(w.throttledAt) >= throttlePause), true
 }
 
-func (w *Worker) processJob(job resources.ClaimedJob) {
-	w.jobCount.Add(1)
-
-	w.emit(Event{
-		Type:      EventJobClaimed,
-		Timestamp: time.Now(),
-		Data:      JobClaimedData{JobID: job.ID, QueueName: job.QueueName},
-	})
-
+// processJob runs a job that a claim sent at that time returned.
+func (w *Worker) processJob(job resources.ClaimedJob, sent time.Time) {
 	// Create job context. It hangs off jobsCtx, not the claim context, so Stop
 	// does not cancel a running handler before the shutdown timeout.
-	jobCtx, jobCancel := context.WithCancel(w.jobContext())
-	w.mu.RLock()
-	workerID := w.workerID
-	w.mu.RUnlock()
+	jobCtx, jobCancel := context.WithCancel(w.child(&w.jobsCtx))
 	aj := &activeJob{
 		jobID:          job.ID,
 		queueName:      job.QueueName,
-		workerID:       workerID,
+		workerID:       w.WorkerID(),
 		retryCount:     job.RetryCount,
 		maxRetries:     job.MaxRetries,
 		timeoutSeconds: job.TimeoutSeconds,
@@ -583,28 +756,42 @@ func (w *Worker) processJob(job resources.ClaimedJob) {
 		settleDone:     make(chan struct{}),
 		abandon:        make(chan struct{}),
 	}
-	// The heartbeat ticker exists before the job is published to activeJobs, so
-	// shutdown never observes a half-built job.
-	aj.heartbeat = time.NewTicker(w.heartbeatInterval())
+	aj.extendLease(sent, w.leaseLength())
+	w.jobCount.Add(1)
+	w.activeJobs.Store(aj, struct{}{})
 
-	w.activeJobs.Store(job.ID, aj)
-
-	// Start job heartbeat
-	go w.jobHeartbeatLoop(aj)
-
-	// Process in goroutine
 	w.jobWG.Add(1)
+	renewing := make(chan struct{})
+	go func() {
+		defer close(renewing)
+		w.jobHeartbeatLoop(aj)
+	}()
+
+	w.emitUntil(w.ctx, Event{
+		Type:      EventJobClaimed,
+		Timestamp: time.Now(),
+		Data:      JobClaimedData{JobID: job.ID, QueueName: job.QueueName},
+	})
+
 	go func() {
 		defer w.jobWG.Done()
 		defer func() {
-			w.activeJobs.CompareAndDelete(job.ID, aj)
+			w.activeJobs.Delete(aj)
 			w.jobCount.Add(-1)
+			select {
+			case w.slotFree <- struct{}{}:
+			default:
+			}
 			jobCancel()
-			aj.heartbeat.Stop()
+			<-renewing
 		}()
 
 		w.runJob(aj, job)
 	}()
+}
+
+func (w *Worker) leaseLength() time.Duration {
+	return time.Duration(w.opts.LeaseDuration) * time.Second
 }
 
 // handlerOutcome says how a handler call ended.
@@ -640,8 +827,10 @@ func (w *Worker) runJob(aj *activeJob, job resources.ClaimedJob) {
 		RawPayload: job.Payload,
 		RetryCount: job.RetryCount,
 		MaxRetries: job.MaxRetries,
-		workerID:   aj.workerID,
-		worker:     w,
+
+		TimeoutSeconds: job.TimeoutSeconds,
+		workerID:       aj.workerID,
+		worker:         w,
 		Progress: func(float64, string) error {
 			return &resources.UnsupportedError{
 				Operation: "JobContext.Progress",
@@ -661,19 +850,16 @@ func (w *Worker) runJob(aj *activeJob, job resources.ClaimedJob) {
 	res, outcome := w.callHandler(aj, handler, jctx)
 	duration := time.Since(aj.startTime)
 
-	// A lease-expired heartbeat already canceled and signaled this exact
-	// execution. Never settle it afterward: doing so would make a stale
-	// complete/fail request and could emit a duplicate lease-loss event.
-	if aj.leaseLost.Load() {
+	// Shutdown may have failed this job already, or a renewal may have found its
+	// lease lost: then the result is dropped.
+	if outcome == handlerAbandoned || !aj.beginSettle() {
 		return
 	}
-
 	switch outcome {
-	case handlerAbandoned:
-		// Shutdown timed out and already failed this job.
-		return
 	case handlerTimedOut:
-		w.emit(Event{
+		// Not longer than until the shutdown timeout: a callback that calls Stop
+		// would wait for the settlement that waits for it.
+		w.emitUntil(w.child(&w.jobsCtx), Event{
 			Type:      EventJobTimeout,
 			Timestamp: time.Now(),
 			Data: JobTimeoutData{
@@ -683,14 +869,12 @@ func (w *Worker) runJob(aj *activeJob, job resources.ClaimedJob) {
 				Duration:       duration,
 			},
 		})
-		w.failJob(aj, errJobTimeout, duration)
+		w.reportFailure(aj, errJobTimeout, duration)
 	default:
 		if res.err != nil {
-			// Job failed
-			w.failJob(aj, res.err, duration)
+			w.reportFailure(aj, res.err, duration)
 		} else {
-			// Job completed
-			w.completeJob(aj, res.result, duration)
+			w.reportCompletion(aj, res.result, duration)
 		}
 	}
 }
@@ -745,32 +929,30 @@ func (w *Worker) callHandler(aj *activeJob, handler JobHandler, jctx *JobContext
 	}
 }
 
-func (w *Worker) completeJob(aj *activeJob, result map[string]any, duration time.Duration) {
-	if aj.leaseLost.Load() || !aj.beginSettle() {
+// reportCompletion sends the result of a job whose settlement the caller claimed
+// with beginSettle, and ends that settlement.
+func (w *Worker) reportCompletion(aj *activeJob, result map[string]any, duration time.Duration) {
+	err := w.acknowledge(aj, func(ctx context.Context) error {
+		return w.jobs.Complete(ctx, aj.jobID, &resources.CompleteJobRequest{
+			WorkerID: aj.workerID,
+			Result:   result,
+			LeaseID:  aj.leaseID,
+		})
+	}, func(err error) bool { return isAlready(err, "completed") })
+	if isResultRefused(err) {
+		// No try will ever get this result accepted. Without a fail the job would be
+		// "processing" until its lease ends, and the handler run again without a word
+		// about the reason.
+		w.handleExecutionError(aj, "complete", err)
+		w.reportFailure(aj, fmt.Errorf("the job result could not be stored: %w", err), duration)
 		return
 	}
-
-	// Background, not a job or worker context: a result must still be sent after
-	// Stop has begun.
-	ctx, cancel := context.WithTimeout(context.Background(), ackTimeout)
-	defer cancel()
-
-	err := w.jobs.Complete(ctx, aj.jobID, &resources.CompleteJobRequest{
-		WorkerID: aj.workerID,
-		Result:   result,
-		LeaseID:  aj.leaseID,
-	})
 	// Signaled as soon as the request is over, before event callbacks run, so a
 	// callback that calls Stop cannot make shutdown wait on its own ack.
 	aj.endSettle()
 	if err != nil {
-		// A retried ack whose first attempt actually landed meets "Job is already
-		// completed". The work is recorded, which is all that matters.
-		if !isAlreadySettled(err) {
-			w.handleExecutionError(aj, "complete", err)
-			return
-		}
-		w.log("Job %s was already completed by an earlier attempt", aj.jobID)
+		w.handleExecutionError(aj, "complete", err)
+		return
 	}
 
 	w.emit(Event{
@@ -787,40 +969,31 @@ func (w *Worker) completeJob(aj *activeJob, result map[string]any, duration time
 	w.log("Job completed: id=%s duration=%v", aj.jobID, duration)
 }
 
-func (w *Worker) failJob(aj *activeJob, jobErr error, duration time.Duration) {
-	if aj.leaseLost.Load() || !aj.beginSettle() {
-		return
-	}
-	w.reportFailure(aj, jobErr, duration)
-}
-
 // reportFailure sends the failure for a job whose settlement the caller already
 // claimed with beginSettle, and ends that settlement.
 func (w *Worker) reportFailure(aj *activeJob, jobErr error, duration time.Duration) {
-	if aj.leaseLost.Load() {
-		aj.endSettle()
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), ackTimeout)
-	defer cancel()
-
 	// FailWithResponse coerces the text: an empty message or one over 2048
 	// characters is rejected by the API and would leave the job processing.
-	response, err := w.jobs.FailWithResponse(ctx, aj.jobID, &resources.FailJobRequest{
-		WorkerID: aj.workerID,
-		Error:    jobErr.Error(),
-		LeaseID:  aj.leaseID,
+	response := &resources.FailJobResponse{}
+	err := w.acknowledge(aj, func(ctx context.Context) error {
+		answer, err := w.jobs.FailWithResponse(ctx, aj.jobID, &resources.FailJobRequest{
+			WorkerID: aj.workerID,
+			Error:    jobErr.Error(),
+			LeaseID:  aj.leaseID,
+		})
+		if err == nil {
+			response = answer
+		}
+		return err
+	}, func(err error) bool {
+		// A fail ends the lease, so the server does not find it any more. While the
+		// lease would still last, nothing else can have ended it.
+		return isAlready(err, "failed", "deadletter") || isLeaseLost(err) && aj.leaseLeft() > 0
 	})
 	aj.endSettle()
 	if err != nil {
-		if !isAlreadySettled(err) {
-			w.handleExecutionError(aj, "fail", err)
-			return
-		}
-		// A retried ack whose first attempt landed; the disposition is unknown.
-		w.log("Job %s was already failed by an earlier attempt", aj.jobID)
-		response = &resources.FailJobResponse{}
+		w.handleExecutionError(aj, "fail", err)
+		return
 	}
 
 	willRetry := aj.retryCount < aj.maxRetries
@@ -843,67 +1016,171 @@ func (w *Worker) reportFailure(aj *activeJob, jobErr error, duration time.Durati
 	w.log("Job failed: id=%s error=%v duration=%v", aj.jobID, jobErr, duration)
 }
 
+// acknowledge sends a complete or fail until the server has taken it.
+//
+// An outage that is longer than the transport's own retries used to throw the
+// finished work away. The lease goes on being renewed meanwhile, so the result is
+// worth sending as long as the lease lasts, and at least for ackTimeout.
+//
+// An earlier try may have been carried out although its answer got lost. Then, and
+// only then, the refusal of the next one is good news: landed recognizes what the
+// server says when the work is recorded already. After a 429 or a refused connection
+// the same words mean that another execution has the job.
+func (w *Worker) acknowledge(aj *activeJob, send func(context.Context) error, landed func(error) bool) error {
+	patience := max(w.ackPatience, aj.leaseLeft())
+	// Background, not a job or claim context: a result must still be sent after Stop
+	// has begun. When the shutdown timeout has expired, repeating ends with ackCtx,
+	// but a try that is under way gets the time it always had.
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
+	defer cancel()
+	defer afterEnd(w.child(&w.jobsCtx), w.ackPatience, cancel)()
+	repeating := w.child(&w.ackCtx)
+
+	mayHaveLanded := false
+	delay := ackRetryDelay
+	for {
+		err := send(ctx)
+		if err == nil {
+			return nil
+		}
+		mayHaveLanded = mayHaveLanded || httpx.MayHaveLanded(err)
+		if mayHaveLanded && landed(err) {
+			w.log("Job %s was already settled by an earlier attempt", aj.jobID)
+			return nil
+		}
+		if !isOutage(err) || ctx.Err() != nil || repeating.Err() != nil {
+			return err
+		}
+
+		w.log("Job %s: sending the acknowledgement again in %v: %v", aj.jobID, delay, err)
+		wait := delay
+		if apiErr, ok := httpx.AsAPIError(err); ok {
+			wait = max(wait, apiErr.RetryAfter)
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return err
+		case <-repeating.Done():
+			timer.Stop()
+			return err
+		}
+		delay = min(2*delay, maxAckRetryDelay)
+	}
+}
+
+// jobHeartbeatLoop renews the lease until the job has ended.
+//
+// The server decides who has the job, so the handler is told to stop when the
+// server says that the lease is lost. A server that does not answer cannot say it.
+// Then the lease counts as lost when a renewal has failed and the lease is over by
+// this worker's clock.
+//
+// The clock can be wrong in two ways, and a renewal that is on its way decides
+// between them: it always gets its full renewTimeout, although the lease may end
+// meanwhile. The price is that a handler can run for up to renewTimeout beside
+// another execution of its job, whose results the server keeps apart by the lease
+// id. The other way round, each answer that takes longer than the lease that is left
+// would cancel a handler whose lease the server has just renewed, and a server under
+// load would get all that work once more.
 func (w *Worker) jobHeartbeatLoop(aj *activeJob) {
+	interval := w.heartbeatInterval()
+	untilRenewal := func() time.Duration { return aj.leaseLeft() - (w.leaseLength() - interval) }
+	next := time.NewTimer(untilRenewal())
+	defer next.Stop()
+
+	failed := false
+	ranOut := func() bool {
+		return failed && aj.leaseLeft() <= 0 && w.loseLease(aj, "renew lease", errLeaseRanOut)
+	}
 	for {
 		select {
 		case <-aj.ctx.Done():
 			return
-		case <-aj.heartbeat.C:
-			if !w.renewJobLease(aj) {
-				return
-			}
+		case <-next.C:
+		}
+		if ranOut() {
+			return
+		}
+		renewed, goOn := w.renewJobLease(aj)
+		failed = !renewed
+		if !goOn || ranOut() {
+			return
+		}
+		if renewed {
+			next.Reset(untilRenewal())
+		} else {
+			next.Reset(renewalPause(aj.leaseLeft(), interval))
 		}
 	}
 }
 
-func (w *Worker) renewJobLease(aj *activeJob) bool {
-	ctx, cancel := context.WithTimeout(aj.ctx, renewTimeout)
+// renewalPause is how long to wait after a renewal that failed when the lease lasts
+// for left: there is time for another try before it ends.
+func renewalPause(left, interval time.Duration) time.Duration {
+	pause := min(interval, max(left/3, minRenewPause))
+	if left > 0 {
+		pause = min(pause, left)
+	}
+	return pause
+}
+
+// renewJobLease sends one renewal. goOn is false when no other makes sense.
+func (w *Worker) renewJobLease(aj *activeJob) (renewed, goOn bool) {
+	ctx, cancel := context.WithTimeout(aj.ctx, w.renewPatience)
 	defer cancel()
 
+	sent := time.Now()
 	if _, err := w.jobs.RenewLease(ctx, aj.jobID, &resources.RenewLeaseRequest{
 		WorkerID:         aj.workerID,
 		LeaseDurationSec: w.opts.LeaseDuration,
 		LeaseID:          aj.leaseID,
 	}); err != nil {
+		if isLeaseLost(err) || isAlreadySettled(err) {
+			// When a complete or fail is being sent, it may have ended the lease. Its
+			// own answer says so better than this one.
+			return false, !w.loseLease(aj, "renew lease", err)
+		}
+		if aj.ctx.Err() != nil {
+			return false, false // the job ended while its renewal was in flight
+		}
 		w.handleExecutionError(aj, "renew lease", err)
-		return !isLeaseExpired(err)
+		return false, true
 	}
+	aj.extendLease(sent, w.leaseLength())
 
-	w.emit(Event{
+	w.emitUntil(aj.ctx, Event{
 		Type:      EventJobHeartbeat,
 		Timestamp: time.Now(),
 		Data:      map[string]string{"job_id": aj.jobID},
 	})
+	return true, true
+}
+
+// loseLease ends an execution whose lease is lost, unless its end is being reported
+// already. It returns whether it did.
+func (w *Worker) loseLease(aj *activeJob, operation string, err error) bool {
+	if !aj.beginSettle() {
+		return false
+	}
+	aj.endSettle()
+	w.reportLostLease(aj, operation, err)
 	return true
 }
 
+// handleExecutionError reports a request about a job that failed. The caller of a
+// complete or fail has claimed the settlement.
 func (w *Worker) handleExecutionError(aj *activeJob, operation string, err error) {
 	w.log("Failed to %s for job %s: %v", operation, aj.jobID, err)
-	if isLeaseExpired(err) {
-		if !aj.leaseLost.CompareAndSwap(false, true) {
-			return
-		}
-		if aj.cancel != nil {
-			aj.cancel()
-		}
-		if aj.heartbeat != nil {
-			aj.heartbeat.Stop()
-		}
-		w.emit(Event{
-			Type:      EventJobLeaseLost,
-			Timestamp: time.Now(),
-			Data: JobLeaseLostData{
-				JobID:     aj.jobID,
-				QueueName: aj.queueName,
-				LeaseID:   leaseIDValue(aj.leaseID),
-				Operation: operation,
-				Error:     err,
-			},
-		})
+	// "Job is already completed" says that another execution has settled it.
+	if isLeaseLost(err) || isAlreadySettled(err) {
+		w.reportLostLease(aj, operation, err)
 		return
 	}
 
-	w.emit(Event{
+	w.emitUntil(w.child(&w.jobsCtx), Event{
 		Type:      EventWorkerError,
 		Timestamp: time.Now(),
 		Data: WorkerErrorData{
@@ -912,18 +1189,97 @@ func (w *Worker) handleExecutionError(aj *activeJob, operation string, err error
 	})
 }
 
+// reportLostLease tells the handler to stop, and the program: the job belongs to
+// another worker, or soon will. The caller has claimed the settlement.
+func (w *Worker) reportLostLease(aj *activeJob, operation string, err error) {
+	if aj.cancel != nil {
+		aj.cancel()
+	}
+	w.emitUntil(w.child(&w.jobsCtx), Event{
+		Type:      EventJobLeaseLost,
+		Timestamp: time.Now(),
+		Data: JobLeaseLostData{
+			JobID:     aj.jobID,
+			QueueName: aj.queueName,
+			LeaseID:   leaseIDValue(aj.leaseID),
+			Operation: operation,
+			Error:     err,
+		},
+	})
+}
+
+// errLeaseRanOut is the JobLeaseLostData.Error of a lease that ended because no
+// renewal reached the server in time.
+var errLeaseRanOut = errors.New("the lease ran out before it could be renewed")
+
+// isOutage reports whether an acknowledgement is worth repeating: the server could
+// not take it, or a proxy answered in its place. Only a body that is too large for
+// the proxy stays too large.
+func isOutage(err error) bool {
+	if apiErr, ok := httpx.AsAPIError(err); ok && apiErr.StatusCode == http.StatusRequestEntityTooLarge {
+		return false
+	}
+	return httpx.IsRetryable(err) || httpx.FromProxy(err)
+}
+
 func isLeaseExpired(err error) bool {
 	var apiErr *httpx.APIError
 	return errors.As(err, &apiErr) && strings.EqualFold(apiErr.Code, "LEASE_EXPIRED")
 }
 
-// isAlreadySettled recognizes the 409 "Job is already <status>" the API sends
-// when an acknowledgement is repeated for a job this worker already settled. It
-// is what a retried complete/fail meets when the first attempt reached the
-// server and only the response was lost.
+// isLeaseLost reports whether the server says that this execution no longer owns
+// its job. Servers may answer 404 as soon as the job is back in the queue, a few
+// seconds after its lease ended. A proxy's 404 says nothing about the job.
+func isLeaseLost(err error) bool {
+	apiErr, ok := httpx.AsAPIError(err)
+	return isLeaseExpired(err) ||
+		ok && apiErr.StatusCode == http.StatusNotFound && httpx.FromAPI(err)
+}
+
+// isAlreadySettled recognizes the 409 "Job is already <status>": the job is
+// settled, by an earlier attempt of the same acknowledgement or by another
+// execution.
 func isAlreadySettled(err error) bool {
 	var conflict *httpx.ConflictError
 	return errors.As(err, &conflict) && !isLeaseExpired(err) && strings.HasPrefix(conflict.Message, "Job is already ")
+}
+
+// isAlready reports whether err is isAlreadySettled with one of these statuses.
+func isAlready(err error, statuses ...string) bool {
+	apiErr, ok := httpx.AsAPIError(err)
+	if !ok || !isAlreadySettled(err) {
+		return false
+	}
+	for _, status := range statuses {
+		if strings.HasPrefix(apiErr.Message, "Job is already "+status) {
+			return true
+		}
+	}
+	return false
+}
+
+// isResultRefused reports whether a complete failed because of the result itself:
+// it cannot be encoded, or the server refuses it as invalid or too large.
+func isResultRefused(err error) bool {
+	if err == nil {
+		return false
+	}
+	var unencodable *json.UnsupportedTypeError
+	var badValue *json.UnsupportedValueError
+	var marshaler *json.MarshalerError
+	if errors.As(err, &unencodable) || errors.As(err, &badValue) || errors.As(err, &marshaler) {
+		return true
+	}
+	apiErr, ok := httpx.AsAPIError(err)
+	switch {
+	case !ok:
+		return false
+	case apiErr.StatusCode == http.StatusRequestEntityTooLarge:
+		return true // also from a proxy, whose limit is just as final
+	default:
+		return httpx.FromAPI(err) &&
+			(apiErr.StatusCode == http.StatusBadRequest || apiErr.StatusCode == http.StatusUnprocessableEntity)
+	}
 }
 
 func leaseIDValue(leaseID *string) string {
@@ -933,33 +1289,37 @@ func leaseIDValue(leaseID *string) string {
 	return *leaseID
 }
 
-func (w *Worker) workerHeartbeatLoop() {
+func (w *Worker) workerHeartbeatLoop(started <-chan struct{}) {
 	defer w.hbWG.Done()
 
-	ctx := w.heartbeatContext()
+	ctx := w.child(&w.hbCtx)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		return
+	}
+	ticker := time.NewTicker(w.workerHeartbeat)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-w.heartbeatTicker.C:
+		case <-ticker.C:
 			// select picks at random when the tick and the shutdown arrive
 			// together; do not start a heartbeat that is already canceled.
 			if ctx.Err() != nil {
 				return
 			}
-			w.sendWorkerHeartbeat()
+			w.sendWorkerHeartbeat(ctx)
 		}
 	}
 }
 
-func (w *Worker) sendWorkerHeartbeat() {
-	ctx, cancel := context.WithTimeout(w.heartbeatContext(), renewTimeout)
+func (w *Worker) sendWorkerHeartbeat(loop context.Context) {
+	ctx, cancel := context.WithTimeout(loop, renewTimeout)
 	defer cancel()
 
-	w.mu.RLock()
-	workerID := w.workerID
-	w.mu.RUnlock()
-
+	workerID := w.WorkerID()
 	if workerID == "" {
 		return
 	}
@@ -985,16 +1345,32 @@ func (w *Worker) sendWorkerHeartbeat() {
 		// Shutdown cancels the heartbeat context once the jobs have drained,
 		// which aborts a heartbeat in flight. That is the intended end of the
 		// heartbeat loop, not a failure worth reporting.
-		if w.heartbeatContext().Err() != nil || errors.Is(err, context.Canceled) {
+		if loop.Err() != nil {
 			return
 		}
 		w.log("Failed to send worker heartbeat: %v", err)
 	} else {
-		w.emit(Event{
+		w.emitUntil(loop, Event{
 			Type:      EventWorkerHeartbeat,
 			Timestamp: time.Now(),
 			Data:      map[string]string{"worker_id": workerID},
 		})
+	}
+}
+
+// emitUntil calls the event callbacks and waits for them, but not longer than
+// ctx lasts. Shutdown ends the contexts of the worker's loops and waits for the
+// loops: without this, a callback on one of them that calls Stop would wait for
+// itself.
+func (w *Worker) emitUntil(ctx context.Context, event Event) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.emit(event)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 }
 

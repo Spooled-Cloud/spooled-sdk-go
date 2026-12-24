@@ -16,18 +16,24 @@ type RetryPolicy struct {
 }
 
 // NewRetryPolicy creates a new retry policy.
+//
+// MaxRetries 0 means no retries. It cannot be told apart from "not set", so it is
+// not replaced by the default. A negative value means no retries too: taken
+// literally it meant no request at all. Delays and the factor fall back to their
+// default when they are zero or negative.
 func NewRetryPolicy(cfg RetryConfig) *RetryPolicy {
-	// Note: MaxRetries == 0 is a valid value (means no retries), so we use -1 as sentinel
-	// for default. However, since we can't distinguish 0 from unset in Go, we don't
-	// default MaxRetries here. Caller must explicitly set it.
-	if cfg.BaseDelay == 0 {
-		cfg.BaseDelay = 1 * time.Second
+	defaults := DefaultRetryConfig()
+	if cfg.MaxRetries < 0 {
+		cfg.MaxRetries = 0
 	}
-	if cfg.MaxDelay == 0 {
-		cfg.MaxDelay = 30 * time.Second
+	if cfg.BaseDelay <= 0 {
+		cfg.BaseDelay = defaults.BaseDelay
 	}
-	if cfg.Factor == 0 {
-		cfg.Factor = 2.0
+	if cfg.MaxDelay <= 0 {
+		cfg.MaxDelay = defaults.MaxDelay
+	}
+	if cfg.Factor <= 0 {
+		cfg.Factor = defaults.Factor
 	}
 
 	return &RetryPolicy{
@@ -39,42 +45,23 @@ func NewRetryPolicy(cfg RetryConfig) *RetryPolicy {
 	}
 }
 
-// Delay calculates the delay for a given retry attempt (0-indexed).
+// Delay calculates the delay for a given retry attempt (0-indexed). With Jitter
+// it is spread between half and one and a half times the exponential delay. It is
+// never longer than MaxDelay.
 func (p *RetryPolicy) Delay(attempt int) time.Duration {
-	// Calculate exponential delay
-	delay := float64(p.BaseDelay) * math.Pow(p.Factor, float64(attempt))
-
-	// Cap at max delay
-	if delay > float64(p.MaxDelay) {
-		delay = float64(p.MaxDelay)
+	if !p.Jitter {
+		return p.DelayWithJitter(attempt, 1)
 	}
-
-	// Add jitter if enabled (±25% of delay)
-	if p.Jitter {
-		// The package-level generator is safe for concurrent use. A per-policy
-		// *rand.Rand is not, and one policy is shared by every goroutine using the
-		// client (worker poll loop, job heartbeats, acks), which raced under -race.
-		jitterFactor := 0.5 + rand.Float64() // 0.5 to 1.5
-		delay = delay * jitterFactor
-	}
-
-	return time.Duration(delay)
+	// The package-level generator is safe for concurrent use. A per-policy
+	// *rand.Rand is not, and one policy is shared by every goroutine using the
+	// client (worker poll loop, job heartbeats, acks), which raced under -race.
+	return p.DelayWithJitter(attempt, 0.5+rand.Float64()) // #nosec G404 -- spreads retries, protects nothing
 }
 
-// DelayWithJitter calculates delay with deterministic jitter for testing.
+// DelayWithJitter calculates the delay with a given jitter factor (0.5 to 1.5).
 func (p *RetryPolicy) DelayWithJitter(attempt int, jitterFactor float64) time.Duration {
-	// Calculate exponential delay
-	delay := float64(p.BaseDelay) * math.Pow(p.Factor, float64(attempt))
-
-	// Cap at max delay
-	if delay > float64(p.MaxDelay) {
-		delay = float64(p.MaxDelay)
-	}
-
-	// Apply jitter factor (expected to be 0.5 to 1.5)
-	delay = delay * jitterFactor
-
-	return time.Duration(delay)
+	delay := math.Min(float64(p.BaseDelay)*math.Pow(p.Factor, float64(attempt)), float64(p.MaxDelay))
+	return time.Duration(math.Min(delay*jitterFactor, float64(p.MaxDelay)))
 }
 
 // ShouldRetry returns true if we haven't exhausted retry attempts.

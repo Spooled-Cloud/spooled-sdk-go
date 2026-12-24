@@ -4,6 +4,7 @@ package spooled
 import (
 	"crypto/tls"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -34,16 +35,26 @@ const (
 )
 
 // RetryConfig configures retry behavior for failed requests.
+//
+// WithRetry replaces the whole default. A field left out is not the default but
+// its zero value: no retries (MaxRetries) and no Jitter. Change a copy instead:
+//
+//	retry := spooled.DefaultRetryConfig()
+//	retry.MaxRetries = 5
+//	client, err := spooled.NewClient(spooled.WithRetry(retry))
 type RetryConfig struct {
-	// MaxRetries is the maximum number of retry attempts.
+	// MaxRetries is the maximum number of retry attempts. 0 or less means none.
 	MaxRetries int
 	// BaseDelay is the initial delay before the first retry.
 	BaseDelay time.Duration
-	// MaxDelay is the maximum delay between retries.
+	// MaxDelay is the maximum delay between retries. A server that asks for a
+	// longer one (Retry-After) gets it, as long as all delays of a call together
+	// stay under MaxRetries * MaxDelay; otherwise the call ends with the error.
 	MaxDelay time.Duration
 	// Factor is the exponential backoff multiplier.
 	Factor float64
-	// Jitter enables randomized jitter on retry delays.
+	// Jitter spreads the delays (half to one and a half times, never above
+	// MaxDelay), so that many clients do not retry at the same moment.
 	Jitter bool
 }
 
@@ -58,7 +69,11 @@ func DefaultRetryConfig() RetryConfig {
 	}
 }
 
-// CircuitBreakerConfig configures the circuit breaker.
+// CircuitBreakerConfig configures the circuit breaker. It counts calls that met
+// an outage: no connection, no answer in time, 5xx.
+//
+// WithCircuitBreaker replaces the whole default: without Enabled the breaker is
+// off. Change a copy of DefaultCircuitBreakerConfig instead.
 type CircuitBreakerConfig struct {
 	// Enabled determines if circuit breaker is active.
 	Enabled bool
@@ -82,17 +97,20 @@ func DefaultCircuitBreakerConfig() CircuitBreakerConfig {
 
 // GRPCOptions configures the gRPC client returned by Client.GRPC.
 type GRPCOptions struct {
-	// UseTLS forces TLS on or off. When nil, TLS is used for port 443 (or an
-	// address with no port) and plaintext for every other port, so a local dev
-	// server at "localhost:50051" works as is and a TLS endpoint on another port
-	// such as "grpc.example.com:8443" needs UseTLS set to true.
+	// UseTLS forces TLS on or off. When nil, TLS is used when TLSConfig is set and
+	// for port 443 (or an address with no port), and plaintext for every other
+	// port, so a local dev server at "localhost:50051" works as is. A TLS endpoint
+	// on another port such as "grpc.example.com:8443" needs UseTLS set to true or
+	// a TLSConfig: without them the API key is sent there in clear text.
 	UseTLS *bool
 	// TLSConfig is a custom TLS configuration (root CAs, client certificates...).
-	// It is only used when TLS is on.
+	// Setting it turns TLS on, unless UseTLS says otherwise.
 	TLSConfig *tls.Config
 	// DialOptions are additional gRPC dial options.
 	DialOptions []googlegrpc.DialOption
-	// Timeout is the connection timeout (default: 5s).
+	// Timeout is how long one attempt to connect may take (default: 5s). How long
+	// a call may take is set by its context; a unary call without a deadline ends
+	// after Config.Timeout.
 	Timeout time.Duration
 }
 
@@ -124,7 +142,8 @@ type Config struct {
 	BaseURL string
 	// WSURL is the WebSocket URL for realtime events.
 	WSURL string
-	// GRPCAddress is the gRPC server address.
+	// GRPCAddress is the gRPC server address. It is empty when BaseURL is not
+	// Spooled Cloud and no address was given; see Client.GRPC.
 	GRPCAddress string
 	// GRPC holds the TLS and dial options for the gRPC client (Client.GRPC).
 	GRPC GRPCOptions
@@ -177,7 +196,9 @@ func WithAdminKey(key string) Option {
 	}
 }
 
-// WithBaseURL sets the base URL for the REST API.
+// WithBaseURL sets the base URL for the REST API. For a server of your own set
+// WithGRPCAddress too if you use Client.GRPC; the realtime URL follows the base
+// URL unless WithWSURL is given.
 func WithBaseURL(url string) Option {
 	return func(c *Config) {
 		c.BaseURL = strings.TrimSuffix(url, "/")
@@ -290,7 +311,6 @@ func newDefaultConfig() *Config {
 	return &Config{
 		BaseURL:          DefaultBaseURL,
 		WSURL:            DefaultWSURL,
-		GRPCAddress:      DefaultGRPCAddress,
 		Timeout:          DefaultTimeout,
 		Retry:            DefaultRetryConfig(),
 		CircuitBreaker:   DefaultCircuitBreakerConfig(),
@@ -332,12 +352,23 @@ func resolveConfig(opts ...Option) *Config {
 		cfg.APIKey = strings.TrimSpace(os.Getenv(EnvAPIKey))
 	}
 
+	// The default gRPC address goes with the default base URL. With any other one
+	// it would hand the key of that server to Spooled Cloud.
+	if cfg.GRPCAddress == "" && isSpooledCloud(cfg.BaseURL) {
+		cfg.GRPCAddress = DefaultGRPCAddress
+	}
+
 	// Derive WS URL from base URL if not explicitly set
 	if cfg.WSURL == DefaultWSURL && cfg.BaseURL != DefaultBaseURL {
 		cfg.WSURL = deriveWSURL(cfg.BaseURL)
 	}
 
 	return cfg
+}
+
+func isSpooledCloud(baseURL string) bool {
+	u, err := url.Parse(baseURL)
+	return err == nil && (u.Hostname() == "spooled.cloud" || strings.HasSuffix(u.Hostname(), ".spooled.cloud"))
 }
 
 // deriveWSURL converts an HTTP URL to a WebSocket URL.
