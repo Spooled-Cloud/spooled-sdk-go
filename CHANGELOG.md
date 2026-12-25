@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.1] - 2026-12-24
+### Fixed
+
+- A realtime client that has only an access token, and nothing to renew it with, stops when the API
+  refuses that token, and reports it. It sent the refused token again without a pause.
+
 ## [1.9.0] - 2026-12-24
 ### Upgrading
 
@@ -1175,4 +1181,4 @@ fields several of these now read.
 [1.0.3]: https://github.com/spooled-cloud/spooled-sdk-go/releases/tag/v1.0.3
 [1.0.2]: https://github.com/spooled-cloud/spooled-sdk-go/releases/tag/v1.0.2
 [1.0.0]: https://github.com/spooled-cloud/spooled-sdk-go/releases/tag/v1.0.0
-[Unreleased]: https://github.com/spooled-cloud/spooled-sdk-go/compare/v1.9.0...HEAD
+[Unreleased]: https://github.com/spooled-cloud/spooled-sdk-go/compare/v1.9.1...HEAD

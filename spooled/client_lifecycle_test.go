@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	googlegrpc "google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 
@@ -221,6 +222,62 @@ func TestRealtime_UsesTheRenewedAccessToken(t *testing.T) {
 	}
 	soon(t, "a reconnect with the next token", func() bool { return streams.Load() == 2 && sse.State() == realtime.StateConnected })
 	_ = sse.Disconnect()
+}
+
+// An access token alone cannot be renewed. Once it had expired, the realtime clients
+// went on presenting it without a word.
+func TestRealtime_ATokenThatCannotBeRenewedEndsTheClient(t *testing.T) {
+	for name, create := range map[string]func(realtime.ConnectionOptions) realtime.RealtimeClient{
+		"websocket": func(o realtime.ConnectionOptions) realtime.RealtimeClient { return realtime.NewWebSocketClient(o) },
+		"sse":       func(o realtime.ConnectionOptions) realtime.RealtimeClient { return realtime.NewSSEClient(o) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case requests.Add(1) > 1: // the token has expired
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = w.Write([]byte(`{"code":"INVALID_TOKEN","message":"Token expired"}`))
+				case strings.HasSuffix(r.URL.Path, "/ws"):
+					if conn, err := websocket.Accept(w, r, nil); err == nil {
+						_ = conn.CloseNow()
+					}
+				default:
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+				}
+			}))
+			defer server.Close()
+			client, err := NewClient(WithAccessToken("OLD"), WithBaseURL(server.URL), WithWSURL("ws"+strings.TrimPrefix(server.URL, "http")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := client.realtimeConnectionOptions()
+			opts.ReconnectDelay, opts.MaxReconnectDelay = time.Millisecond, time.Millisecond
+			c := create(opts)
+			failures := make(chan string, 1)
+			c.OnEvent(func(e *realtime.Event) {
+				if e.Type == realtime.EventError {
+					failures <- string(e.Data)
+				}
+			})
+			if err := c.Connect(); err != nil {
+				t.Fatalf("connect: %v", err)
+			}
+			defer func() { _ = c.Disconnect() }()
+			select {
+			case reason := <-failures:
+				if !strings.Contains(reason, "401") {
+					t.Errorf("reason = %s, want the 401", reason)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("still trying after %d requests with the expired token", requests.Load())
+			}
+			if n := requests.Load(); n != 2 {
+				t.Errorf("requests = %d, want 2", n)
+			}
+		})
+	}
 }
 
 type grpcServer struct {

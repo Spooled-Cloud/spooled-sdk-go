@@ -476,9 +476,10 @@ func (c *Client) realtimeConnectionOptions() realtime.ConnectionOptions {
 		Token:   c.cfg.AccessToken,
 		APIKey:  c.cfg.APIKey,
 	}
-	if c.cfg.AccessToken != "" && c.cfg.AutoRefreshToken {
+	if c.cfg.AccessToken != "" && c.cfg.AutoRefreshToken && (c.cfg.RefreshToken != "" || c.cfg.APIKey != "") {
 		// The REST calls renew the token; a connection made days later needs the
-		// current one, not the one the client was created with.
+		// current one, not the one the client was created with. A token that nothing
+		// can renew is final once the API refuses it, so it has no source.
 		opts.TokenSource = c.transport.AccessToken
 	}
 	return opts
