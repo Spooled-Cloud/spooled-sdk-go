@@ -753,10 +753,16 @@ failed, err := client.FailWithResponse(ctx, &spooledgrpc.FailRequest{
 
 // Stream jobs (server-side streaming)
 stream, err := client.StreamJobs(ctx, "high-throughput", workerID)
+if err != nil {
+    log.Fatal(err)
+}
 for {
     job, err := stream.Recv()
     if err == io.EOF {
-        break
+        break // The server ended the stream.
+    }
+    if err != nil {
+        log.Fatal(err) // Connection lost, key refused, ctx done: this stream is over.
     }
     // Process job...
 }
