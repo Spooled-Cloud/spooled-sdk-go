@@ -175,6 +175,11 @@ func (c *Client) withAuth(ctx context.Context) context.Context {
 	return ctx
 }
 
+// errNilRequest is what a method answers when it is called without a request.
+func errNilRequest(method string) error {
+	return fmt.Errorf("spooled/grpc: %s: request is nil", method)
+}
+
 // Queue Service Methods
 
 // EnqueueRequest is the request for enqueueing a job.
@@ -217,6 +222,9 @@ type EnqueueResponse struct {
 
 // Enqueue enqueues a new job.
 func (c *Client) Enqueue(ctx context.Context, req *EnqueueRequest) (*EnqueueResponse, error) {
+	if req == nil {
+		return nil, errNilRequest("Enqueue")
+	}
 	ctx = c.withAuth(ctx)
 
 	pbReq := &pb.EnqueueRequest{
@@ -311,6 +319,9 @@ type DequeueResponse struct {
 
 // Dequeue dequeues jobs for a worker.
 func (c *Client) Dequeue(ctx context.Context, req *DequeueRequest) (*DequeueResponse, error) {
+	if req == nil {
+		return nil, errNilRequest("Dequeue")
+	}
 	ctx = c.withAuth(ctx)
 
 	pbReq := &pb.DequeueRequest{
@@ -347,6 +358,9 @@ type CompleteRequest struct {
 
 // Complete marks a job as completed.
 func (c *Client) Complete(ctx context.Context, req *CompleteRequest) error {
+	if req == nil {
+		return errNilRequest("Complete")
+	}
 	ctx = c.withAuth(ctx)
 
 	pbReq := &pb.CompleteRequest{
@@ -401,6 +415,9 @@ type FailResponse struct {
 // backoff until max_retries is used up, like a failure reported over REST.
 // FailWithResponse also returns whether the job will be retried.
 func (c *Client) Fail(ctx context.Context, req *FailRequest) error {
+	if req == nil {
+		return errNilRequest("Fail")
+	}
 	_, err := c.FailWithResponse(ctx, req)
 	return err
 }
@@ -408,6 +425,9 @@ func (c *Client) Fail(ctx context.Context, req *FailRequest) error {
 // FailWithResponse marks a job as failed like Fail and returns the server's
 // decision: whether the job will be retried and after what delay.
 func (c *Client) FailWithResponse(ctx context.Context, req *FailRequest) (*FailResponse, error) {
+	if req == nil {
+		return nil, errNilRequest("FailWithResponse")
+	}
 	ctx = c.withAuth(ctx)
 
 	resp, err := c.queueClient.Fail(ctx, newFailRequest(req))
@@ -524,6 +544,9 @@ type RenewLeaseResponse struct {
 
 // RenewLease renews the lease on a job.
 func (c *Client) RenewLease(ctx context.Context, req *RenewLeaseRequest) (*RenewLeaseResponse, error) {
+	if req == nil {
+		return nil, errNilRequest("RenewLease")
+	}
 	ctx = c.withAuth(ctx)
 
 	pbReq := &pb.RenewLeaseRequest{
@@ -547,6 +570,34 @@ func (c *Client) RenewLease(ctx context.Context, req *RenewLeaseRequest) (*Renew
 	}
 
 	return result, nil
+}
+
+// ReleaseRequest is the request to give a dequeued job back.
+type ReleaseRequest struct {
+	JobID    string
+	WorkerID string
+	// LeaseID is the lease fencing token from the dequeued Job (Job.LeaseID).
+	// It is required.
+	LeaseID string
+}
+
+// Release gives a dequeued job back without running it: it can be claimed again
+// at once, and no retry is counted. It is for a worker that stops before it has
+// begun a job.
+//
+// A server older than 0.1.134 answers Unimplemented. FailedPrecondition means
+// that the lease is lost or the job was released already.
+func (c *Client) Release(ctx context.Context, req *ReleaseRequest) error {
+	if req == nil {
+		return errNilRequest("Release")
+	}
+	// On the connection itself: pb.QueueServiceClient does not list the method,
+	// so that code which implements that interface still compiles.
+	return c.conn.Invoke(c.withAuth(ctx), pb.QueueService_Release_FullMethodName, &pb.ReleaseRequest{
+		JobId:    req.JobID,
+		WorkerId: req.WorkerID,
+		LeaseId:  req.LeaseID,
+	}, &pb.ReleaseResponse{}, grpc.StaticMethod())
 }
 
 // GetJob retrieves a job by ID.
@@ -630,9 +681,7 @@ type RegisterWorkerRequest struct {
 	// [A-Za-z0-9._-]. Send the same id after a restart and the server updates
 	// that worker instead of adding one, so a restarting worker does not count
 	// twice against the plan's worker limit. Empty: the server assigns a new
-	// id. An id another organization already uses fails with AlreadyExists:
-	// worker ids are global across all organizations, so a fixed name such as
-	// "worker-1" or a bare hostname may already be taken.
+	// id. Worker ids belong to your organization (API 0.1.134 or later).
 	WorkerID string
 }
 
@@ -645,6 +694,9 @@ type RegisterWorkerResponse struct {
 
 // RegisterWorker registers a new worker.
 func (c *Client) RegisterWorker(ctx context.Context, req *RegisterWorkerRequest) (*RegisterWorkerResponse, error) {
+	if req == nil {
+		return nil, errNilRequest("RegisterWorker")
+	}
 	ctx = c.withAuth(ctx)
 
 	pbReq := &pb.RegisterWorkerRequest{
@@ -690,6 +742,9 @@ type WorkerHeartbeatResponse struct {
 // WorkerHeartbeat sends a worker heartbeat. WorkerHeartbeatWithResponse also
 // returns what the server answers.
 func (c *Client) WorkerHeartbeat(ctx context.Context, req *WorkerHeartbeatRequest) error {
+	if req == nil {
+		return errNilRequest("WorkerHeartbeat")
+	}
 	_, err := c.WorkerHeartbeatWithResponse(ctx, req)
 	return err
 }
@@ -697,6 +752,9 @@ func (c *Client) WorkerHeartbeat(ctx context.Context, req *WorkerHeartbeatReques
 // WorkerHeartbeatWithResponse sends a worker heartbeat and returns the server's
 // answer.
 func (c *Client) WorkerHeartbeatWithResponse(ctx context.Context, req *WorkerHeartbeatRequest) (*WorkerHeartbeatResponse, error) {
+	if req == nil {
+		return nil, errNilRequest("WorkerHeartbeatWithResponse")
+	}
 	resp, err := c.workerClient.Heartbeat(c.withAuth(ctx), &pb.HeartbeatRequest{
 		WorkerId:    req.WorkerID,
 		CurrentJobs: req.CurrentJobs,

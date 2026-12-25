@@ -21,6 +21,7 @@ type recordingQueueServer struct {
 	enqueue  *pb.EnqueueRequest
 	complete *pb.CompleteRequest
 	fail     *pb.FailRequest
+	release  *pb.ReleaseRequest
 }
 
 func (s *recordingQueueServer) Enqueue(_ context.Context, req *pb.EnqueueRequest) (*pb.EnqueueResponse, error) {
@@ -42,6 +43,13 @@ func (s *recordingQueueServer) Fail(_ context.Context, req *pb.FailRequest) (*pb
 	defer s.mu.Unlock()
 	s.fail = req
 	return &pb.FailResponse{Success: true}, nil
+}
+
+func (s *recordingQueueServer) Release(_ context.Context, req *pb.ReleaseRequest) (*pb.ReleaseResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.release = req
+	return &pb.ReleaseResponse{Success: true}, nil
 }
 
 // startPlaintextServer serves rec on a real loopback TCP port and returns
@@ -248,11 +256,26 @@ func TestFail_CoercesErrorText(t *testing.T) {
 		t.Errorf("empty error sent as %q, want %q", rec.fail.GetError(), "Job failed")
 	}
 
-	long := strings.Repeat("é", 3000) // 2 bytes per character
+	long := strings.Repeat("日", 3000) // 3 bytes per character
 	if err := client.Fail(ctx, &FailRequest{JobID: "j", WorkerID: "w", Error: long}); err != nil {
 		t.Fatalf("Fail: %v", err)
 	}
-	if n := len([]rune(rec.fail.GetError())); n != 2048 {
-		t.Errorf("long error sent with %d characters, want 2048", n)
+	if n := len(rec.fail.GetError()); n != 4095 {
+		t.Errorf("long error sent with %d bytes, want 4095, the last full character", n)
+	}
+}
+
+func TestClient_ReleaseSendsTheClaim(t *testing.T) {
+	rec := &recordingQueueServer{}
+	client, err := NewClient(ClientOptions{Address: startPlaintextServer(t, rec)})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer client.Close()
+	if err := client.Release(context.Background(), &ReleaseRequest{JobID: "j", WorkerID: "w", LeaseID: "l"}); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if rec.release.GetJobId() != "j" || rec.release.GetWorkerId() != "w" || rec.release.GetLeaseId() != "l" {
+		t.Errorf("sent %v", rec.release)
 	}
 }

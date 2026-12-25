@@ -2,6 +2,8 @@ package resources
 
 import (
 	"context"
+	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/spooled-cloud/spooled-sdk-go/internal/httpx"
@@ -68,7 +70,44 @@ type WorkerSummary struct {
 	JobsFailed int64 `json:"jobs_failed"`
 }
 
-// ListSummaries retrieves worker summaries.
+// ListWorkersParams choose a page of the worker list.
+type ListWorkersParams struct {
+	// Limit is the page size, 1 to 100 (the default).
+	Limit  *int `json:"limit,omitempty"`
+	Offset *int `json:"offset,omitempty"`
+}
+
+// WorkersPage is one page of the worker list.
+type WorkersPage struct {
+	Workers []WorkerSummary
+	// HasMore is the API's X-Has-More header: true when more workers follow.
+	HasMore bool
+}
+
+// ListPage retrieves one page of worker summaries together with the X-Has-More
+// hint. A server older than 0.1.135 takes no limit or offset: it answers with
+// every worker and HasMore false.
+func (r *WorkersResource) ListPage(ctx context.Context, params *ListWorkersParams) (*WorkersPage, error) {
+	query := url.Values{}
+	if params != nil {
+		if params.Limit != nil {
+			query.Set("limit", strconv.Itoa(*params.Limit))
+		}
+		if params.Offset != nil {
+			query.Set("offset", strconv.Itoa(*params.Offset))
+		}
+	}
+	var page WorkersPage
+	hasMore, err := r.base.getPage(ctx, "/api/v1/workers", query, &page.Workers)
+	if err != nil {
+		return nil, err
+	}
+	page.HasMore = hasMore
+	return &page, nil
+}
+
+// ListSummaries retrieves worker summaries: the first 100, those that report first.
+// ListPage reaches the others.
 func (r *WorkersResource) ListSummaries(ctx context.Context) ([]WorkerSummary, error) {
 	var result []WorkerSummary
 	if err := r.base.Get(ctx, "/api/v1/workers", &result); err != nil {
@@ -77,7 +116,8 @@ func (r *WorkersResource) ListSummaries(ctx context.Context) ([]WorkerSummary, e
 	return result, nil
 }
 
-// List retrieves worker summaries as legacy Worker values. The list has no
+// List retrieves worker summaries as legacy Worker values (since API 0.1.135 the
+// first 100, see ListPage). The list has no
 // OrganizationID, WorkerType, Metadata, Version, RegisteredAt and UpdatedAt; these
 // fields stay empty.
 //
@@ -124,13 +164,12 @@ type RegisterWorkerRequest struct {
 	// [A-Za-z0-9._-]. Supplying the same value across restarts makes
 	// registration an upsert, so the process reuses one worker row. Leave it
 	// nil and the server mints a UUID instead, which means every restart
-	// leaves the previous row counting against the plan worker cap until the
-	// stale-worker reaper clears it (roughly two minutes) - enough for a
+	// leaves the previous row counting against the plan worker cap until it
+	// has been silent for 90 seconds - enough for a
 	// crash-looping worker on a tight plan to 429 itself out of registering.
 	// Re-registering an ID this organization already owns is not charged
-	// against the cap; an ID owned by a different organization returns 409.
-	// Worker ids are global across all organizations, so a fixed name such as
-	// "worker-1" or a bare hostname may already be taken: use one unique to you.
+	// against the cap. Worker ids belong to your organization (API 0.1.134 or
+	// later).
 	WorkerID       *string        `json:"worker_id,omitempty"`
 	QueueName      string         `json:"queue_name"`
 	Hostname       string         `json:"hostname"`

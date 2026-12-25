@@ -315,12 +315,15 @@ func TestCoerceFailureMessage(t *testing.T) {
 		{"empty becomes default", "", func(s string) bool { return s == "Job failed" }},
 		{"blank becomes default", "  \n\t", func(s string) bool { return s == "Job failed" }},
 		{"short is untouched", "boom", func(s string) bool { return s == "boom" }},
-		{"exactly 2048 is untouched", strings.Repeat("a", 2048), func(s string) bool { return len(s) == 2048 }},
-		{"long ascii is cut to 2048", long, func(s string) bool { return len(s) == 2048 }},
+		{"exactly 4096 bytes are untouched", strings.Repeat("a", 4096), func(s string) bool { return len(s) == 4096 }},
+		{"long ascii is cut to 4096 bytes", long, func(s string) bool { return len(s) == 4096 }},
 		{"long multibyte is cut on a character boundary", multibyte, func(s string) bool {
-			return len([]rune(s)) == 2048 && strings.ToValidUTF8(s, "") == s && strings.HasSuffix(s, "日")
+			return s == strings.Repeat("日", 4096/3) // 4095 bytes
 		}},
-		{"2048 multibyte characters are untouched", strings.Repeat("日", 2048), func(s string) bool { return len([]rune(s)) == 2048 }},
+		{"a four byte character on the limit is left out", strings.Repeat("a", 4093) + "😀", func(s string) bool {
+			return s == strings.Repeat("a", 4093)
+		}},
+		{"2048 characters of two bytes are untouched", strings.Repeat("é", 2048), func(s string) bool { return len(s) == 4096 }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -354,8 +357,8 @@ func TestFail_SendsAcceptableErrorText(t *testing.T) {
 	if got := bodies[0]["error"]; got != "Job failed" {
 		t.Errorf("empty error sent as %v", got)
 	}
-	if got := bodies[1]["error"].(string); len(got) != 2048 {
-		t.Errorf("long error sent with %d characters, want 2048", len(got))
+	if got := bodies[1]["error"].(string); len(got) != 4096 {
+		t.Errorf("long error sent with %d bytes, want 4096", len(got))
 	}
 	if req.Error != "" {
 		t.Errorf("the caller's request was mutated: %q", req.Error)

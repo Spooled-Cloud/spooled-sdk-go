@@ -87,6 +87,8 @@ type JobSummary struct {
 	ScheduledAt *time.Time `json:"scheduled_at,omitempty"`
 	StartedAt   *time.Time `json:"started_at,omitempty"`
 	CompletedAt *time.Time `json:"completed_at,omitempty"`
+	// UpdatedAt is nil from a server older than 0.1.135.
+	UpdatedAt *time.Time `json:"updated_at,omitempty"`
 }
 
 // ListJobsParams are parameters for listing jobs. See

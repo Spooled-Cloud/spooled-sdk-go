@@ -486,3 +486,27 @@ func TestDLQRetry_SendsLimitAndReadsSkippedJobs(t *testing.T) {
 		t.Fatalf("unset limit was sent: %v", bodies[1])
 	}
 }
+
+func TestJobsRelease(t *testing.T) {
+	var path string
+	var body map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.Method + " " + r.URL.Path
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true}`))
+	}))
+	defer server.Close()
+
+	jobs := NewJobsResource(httpx.NewTransport(httpx.Config{BaseURL: server.URL, APIKey: "sp_test_key"}))
+	lease := "l"
+	if err := jobs.Release(context.Background(), "j1", &ReleaseJobRequest{WorkerID: "w", LeaseID: &lease}); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if path != "POST /api/v1/jobs/j1/release" || body["worker_id"] != "w" || body["lease_id"] != "l" {
+		t.Errorf("sent %s %v", path, body)
+	}
+	if err := jobs.Release(context.Background(), "..", &ReleaseJobRequest{WorkerID: "w"}); err == nil {
+		t.Error("an unsafe job id was accepted")
+	}
+}

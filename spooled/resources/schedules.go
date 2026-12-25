@@ -39,12 +39,17 @@ type Schedule struct {
 	TimeoutSeconds  int        `json:"timeout_seconds"`
 	IsActive        bool       `json:"is_active"`
 	LastRunAt       *time.Time `json:"last_run_at,omitempty"`
-	NextRunAt       *time.Time `json:"next_run_at,omitempty"`
-	RunCount        int        `json:"run_count"`
-	Tags            any        `json:"tags,omitempty"`
-	Metadata        any        `json:"metadata,omitempty"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
+	// LastRunStatus is "running" (the job of the last run has not ended),
+	// "success", or "failed" (the job was dead-lettered or cancelled, or the run
+	// could not create one). It is nil for a schedule that never ran, and from a
+	// server older than 0.1.135.
+	LastRunStatus *ScheduleRunStatus `json:"last_run_status,omitempty"`
+	NextRunAt     *time.Time         `json:"next_run_at,omitempty"`
+	RunCount      int                `json:"run_count"`
+	Tags          any                `json:"tags,omitempty"`
+	Metadata      any                `json:"metadata,omitempty"`
+	CreatedAt     time.Time          `json:"created_at"`
+	UpdatedAt     time.Time          `json:"updated_at"`
 }
 
 // ListSchedulesParams are parameters for listing schedules. The filters are applied
@@ -318,6 +323,9 @@ const (
 	ScheduleRunStatusRunning   ScheduleRunStatus = "running"
 	ScheduleRunStatusCompleted ScheduleRunStatus = "completed"
 	ScheduleRunStatusFailed    ScheduleRunStatus = "failed"
+	// ScheduleRunStatusSuccess is how Schedule.LastRunStatus says that the job of
+	// the last run completed.
+	ScheduleRunStatusSuccess ScheduleRunStatus = "success"
 )
 
 // ScheduleRun represents a schedule execution run.

@@ -102,6 +102,29 @@ func TestSilence_AStreamThatDiesAtOnceIsNoticed(t *testing.T) {
 	}
 }
 
+// The stream of all events can die after an event and before its first health
+// event, ten seconds after it was opened. The API's greeting says that it sends
+// something regularly, so this silence is noticed too.
+func TestSilence_AStreamThatDiesAfterAnEarlyEventIsNoticed(t *testing.T) {
+	const idle = 100 * time.Millisecond
+	var dials atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dials.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, ": connected\n\nevent: job.created\ndata: %s\n\n", jobCreated("j", "q"))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	c := NewSSEClient(ConnectionOptions{BaseURL: server.URL, Token: "t", ReconnectDelay: time.Millisecond})
+	c.idle, c.answerWait = idle, idle
+	if err := c.Connect(); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer c.Disconnect()
+	eventually(t, "a second connection", func() bool { return dials.Load() >= 2 })
+}
+
 // Nothing happens for a while, or a handler takes its time: no reason to reconnect,
 // because the events in between would be lost.
 func TestSilence_AQuietConnectionIsKept(t *testing.T) {

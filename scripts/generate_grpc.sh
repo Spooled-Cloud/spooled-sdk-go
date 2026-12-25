@@ -54,5 +54,20 @@ protoc \
     -I "$OUTPUT_DIR" \
     "$OUTPUT_DIR/spooled.proto"
 
+# The one deliberate difference in the Go code. QueueServiceClient is an exported
+# interface that programs implement (test doubles), so it must not grow: the
+# method of an RPC added to the service since 1.8.0 is taken out of it.
+# grpc.Client calls such an RPC on the connection itself.
+STUBS="$OUTPUT_DIR/spooled_grpc.pb.go"
+awk '
+    /^type QueueServiceClient interface [{]$/ { inside = 1 }
+    inside && /^\t\/\// { comment = comment $0 "\n"; next }
+    inside && /^\tRelease\(/ { comment = ""; removed++; next }
+    inside && /^[}]$/ { inside = 0 }
+    { printf "%s", comment; comment = ""; print }
+    END { exit removed == 1 ? 0 : 1 }
+' "$STUBS" > "$STUBS.tmp" || { rm -f "$STUBS.tmp"; echo "Error: Release not found once in QueueServiceClient; review the SDK override above" >&2; exit 1; }
+mv "$STUBS.tmp" "$STUBS"
+
 echo "Generated gRPC stubs in $OUTPUT_DIR"
 echo "Done!"

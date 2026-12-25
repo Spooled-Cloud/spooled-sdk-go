@@ -175,28 +175,92 @@ func TestStart_ContextEndsDuringRegistration(t *testing.T) {
 	}
 }
 
-// The server leases the jobs when it answers a claim. If Stop cut the claim off,
-// nobody ran them until the lease ended.
-func TestStop_RunsTheJobsOfAClaimInFlight(t *testing.T) {
-	api := newFakeAPI(t, claimOne("j", `{}`, ""))
+// claimInFlight starts a worker and stops it while its first claim waits for the
+// answer, which arrives after the stop has begun.
+func claimInFlight(t *testing.T, api *fakeAPI, opts Options, handler JobHandler, events *eventLog) {
+	t.Helper()
 	claiming := make(chan struct{})
-	api.respond = func(path string, nth int, _ http.ResponseWriter) bool {
+	rest := api.respond
+	api.respond = func(path string, nth int, w http.ResponseWriter) bool {
 		if path == "/api/v1/jobs/claim" && nth == 1 {
 			close(claiming)
 			time.Sleep(200 * time.Millisecond)
 		}
-		return false
+		return rest != nil && rest(path, nth, w)
 	}
-	w := api.newWorker(Options{}, httpx.RetryConfig{})
-	w.Process(nothing)
+	w := api.newWorker(opts, httpx.RetryConfig{})
+	w.Process(handler)
+	w.OnEvent(events.add)
 	if err := w.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	<-claiming
 	_ = w.Stop()
-	if got := strings.Join(api.order(), " "); got != "complete deregister" {
-		t.Errorf("requests = %q, want the job completed and then the worker deregistered", got)
+}
+
+// The server leases the jobs when it answers a claim. If Stop cut the claim off,
+// nobody ran them until the lease ended; running them would hold the stop up.
+func TestStop_GivesBackTheJobsOfAClaimInFlight(t *testing.T) {
+	two := `{"jobs":[{"id":"a","queue_name":"q","lease_id":"lease-a"},{"id":"b","queue_name":"q","lease_id":"lease-b"}]}`
+	for name, refusal := range map[string]struct {
+		status int
+		body   string
+	}{
+		"released":        {200, `{"success":true}`},
+		"older server":    {404, ""},
+		"lease is lost":   {409, leaseExpired},
+		"server in doubt": {500, unavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := newFakeAPI(t, two)
+			api.respond = func(path string, _ int, w http.ResponseWriter) bool {
+				return strings.HasSuffix(path, "/release") && answer(w, refusal.status, refusal.body)
+			}
+			var events eventLog
+			var ran atomic.Int32
+			claimInFlight(t, api, Options{Concurrency: 2}, func(*JobContext) (map[string]any, error) {
+				ran.Add(1)
+				return nil, nil
+			}, &events)
+			if got := strings.Join(api.order(), " "); got != "release release deregister" {
+				t.Errorf("requests = %q, want both jobs released and then the worker deregistered", got)
+			}
+			for _, call := range api.to("/release") {
+				id := strings.Split(call.Path, "/")[4]
+				if call.Body["worker_id"] != "w-test" || call.Body["lease_id"] != "lease-"+id {
+					t.Errorf("release of %s sent %v", id, call.Body)
+				}
+			}
+			if ran.Load() != 0 || len(events.of(EventWorkerError)) != 0 || len(events.of(EventJobClaimed)) != 0 {
+				t.Errorf("handlers run = %d, events = %+v; want none", ran.Load(), events.events)
+			}
+		})
 	}
+
+	t.Run("no lease id", func(t *testing.T) {
+		api := newFakeAPI(t, `{"jobs":[{"id":"j","queue_name":"q"}]}`)
+		claimInFlight(t, api, Options{}, nothing, &eventLog{})
+		if got := strings.Join(api.order(), " "); got != "complete deregister" {
+			t.Errorf("requests = %q, want the job run as before", got)
+		}
+	})
+
+	t.Run("a release without an answer ends with the shutdown timeout", func(t *testing.T) {
+		api := newFakeAPI(t, claimOne("j", `{}`, ""))
+		unblock := make(chan struct{})
+		t.Cleanup(func() { close(unblock) })
+		api.respond = func(path string, _ int, _ http.ResponseWriter) bool {
+			if strings.HasSuffix(path, "/release") {
+				<-unblock
+			}
+			return false
+		}
+		began := time.Now()
+		claimInFlight(t, api, Options{ShutdownTimeout: 100 * time.Millisecond}, nothing, &eventLog{})
+		if took := time.Since(began); took > 3*time.Second {
+			t.Errorf("stop took %v, want little more than the shutdown timeout", took)
+		}
+	})
 }
 
 func TestStart_AfterStopSaysWhy(t *testing.T) {

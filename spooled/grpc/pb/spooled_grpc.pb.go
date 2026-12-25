@@ -24,6 +24,7 @@ const (
 	QueueService_Complete_FullMethodName      = "/spooled.v1.QueueService/Complete"
 	QueueService_Fail_FullMethodName          = "/spooled.v1.QueueService/Fail"
 	QueueService_RenewLease_FullMethodName    = "/spooled.v1.QueueService/RenewLease"
+	QueueService_Release_FullMethodName       = "/spooled.v1.QueueService/Release"
 	QueueService_GetJob_FullMethodName        = "/spooled.v1.QueueService/GetJob"
 	QueueService_GetQueueStats_FullMethodName = "/spooled.v1.QueueService/GetQueueStats"
 	QueueService_StreamJobs_FullMethodName    = "/spooled.v1.QueueService/StreamJobs"
@@ -121,6 +122,16 @@ func (c *queueServiceClient) RenewLease(ctx context.Context, in *RenewLeaseReque
 	return out, nil
 }
 
+func (c *queueServiceClient) Release(ctx context.Context, in *ReleaseRequest, opts ...grpc.CallOption) (*ReleaseResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReleaseResponse)
+	err := c.cc.Invoke(ctx, QueueService_Release_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *queueServiceClient) GetJob(ctx context.Context, in *GetJobRequest, opts ...grpc.CallOption) (*GetJobResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetJobResponse)
@@ -190,6 +201,8 @@ type QueueServiceServer interface {
 	Fail(context.Context, *FailRequest) (*FailResponse, error)
 	// Renew job lease
 	RenewLease(context.Context, *RenewLeaseRequest) (*RenewLeaseResponse, error)
+	// Give a claimed job back, for a worker that stops. No retry is counted.
+	Release(context.Context, *ReleaseRequest) (*ReleaseResponse, error)
 	// Get job status
 	GetJob(context.Context, *GetJobRequest) (*GetJobResponse, error)
 	// Get queue statistics
@@ -228,6 +241,9 @@ func (UnimplementedQueueServiceServer) Fail(context.Context, *FailRequest) (*Fai
 }
 func (UnimplementedQueueServiceServer) RenewLease(context.Context, *RenewLeaseRequest) (*RenewLeaseResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RenewLease not implemented")
+}
+func (UnimplementedQueueServiceServer) Release(context.Context, *ReleaseRequest) (*ReleaseResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Release not implemented")
 }
 func (UnimplementedQueueServiceServer) GetJob(context.Context, *GetJobRequest) (*GetJobResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetJob not implemented")
@@ -352,6 +368,24 @@ func _QueueService_RenewLease_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _QueueService_Release_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReleaseRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(QueueServiceServer).Release(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: QueueService_Release_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(QueueServiceServer).Release(ctx, req.(*ReleaseRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _QueueService_GetJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(GetJobRequest)
 	if err := dec(in); err != nil {
@@ -432,6 +466,10 @@ var QueueService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RenewLease",
 			Handler:    _QueueService_RenewLease_Handler,
+		},
+		{
+			MethodName: "Release",
+			Handler:    _QueueService_Release_Handler,
 		},
 		{
 			MethodName: "GetJob",

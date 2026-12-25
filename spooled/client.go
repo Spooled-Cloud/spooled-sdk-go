@@ -43,7 +43,7 @@ type SpooledWorkerOptions struct {
 	// Metadata contains additional worker metadata.
 	Metadata map[string]string
 	// WorkerID is an optional stable worker id, see worker.Options.WorkerID. Leave
-	// it empty unless you have a reason: ids are global across all organizations.
+	// it empty unless you have a reason.
 	WorkerID string
 	// OnEvent is called for every worker event: jobs claimed, completed and failed,
 	// and worker.EventWorkerError when a poll fails, for example because the key

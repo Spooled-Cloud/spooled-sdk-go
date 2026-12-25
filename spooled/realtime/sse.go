@@ -246,8 +246,8 @@ func (l *sseLink) serve(ctx context.Context) error {
 	// A server that is gone without a word leaves the stream open for ever. What it
 	// sends at regular times (comments, its health, the counts of a queue) tells it
 	// from one that has nothing to say: once that comes, its absence means that
-	// nobody is there. The first comment is a greeting. Until the first event the
-	// client also expects one of these signs, so that a stream that dies as soon as it
+	// nobody is there. The API's greeting promises such signs; of other comments
+	// the first one does not. Until the first event the client also expects one of these signs, so that a stream that dies as soon as it
 	// is open is noticed. The time a handler takes does not count.
 	quiet := time.AfterFunc(time.Hour, l.cancel)
 	quiet.Stop()
@@ -298,6 +298,10 @@ func (l *sseLink) serve(ctx context.Context) error {
 			}
 			data.WriteString(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
 		} else if strings.HasPrefix(line, ":") {
+			// The API greets with ": connected". A server that does so also sends
+			// something at regular times from the start, at the latest a comment
+			// after 15 seconds without an event.
+			regular = regular || strings.TrimSpace(line[1:]) == "connected"
 			// Comment line, ignore (often used for keep-alive)
 			c.log("SSE comment: %s", line)
 			comments++

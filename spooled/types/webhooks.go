@@ -24,6 +24,7 @@ const (
 	WebhookEventJobRetried         WebhookEvent = "job.retried"
 	WebhookEventWorkflowCompleted  WebhookEvent = "workflow.completed"
 	WebhookEventWorkflowFailed     WebhookEvent = "workflow.failed"
+	WebhookEventWorkflowCancelled  WebhookEvent = "workflow.cancelled" // API 0.1.135+
 )
 
 // WebhookFormat is the body an outgoing webhook is delivered as.

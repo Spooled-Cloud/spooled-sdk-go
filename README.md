@@ -363,6 +363,17 @@ for _, job := range claimed.Jobs {
 }
 ```
 
+A claimed job that will not be run can be given back: it is claimable at once
+and no retry is counted (API 0.1.134 or later). A second release, or one after
+the lease was lost, is a `409` (`*spooled.ConflictError`).
+
+```go
+err = client.Jobs().Release(ctx, job.ID, &resources.ReleaseJobRequest{
+    WorkerID: reg.ID,
+    LeaseID:  job.LeaseID,
+})
+```
+
 `Jobs().FailWithResponse` returns `WillRetry` only when the API sends it; the
 REST endpoint currently answers `{"success": true}` alone, so it is `nil` there
 (the job is retried while `RetryCount < MaxRetries`). The gRPC
@@ -465,28 +476,34 @@ How the worker behaves:
   worker goes on sending a `complete` or `fail` through a longer outage, as long
   as the lease lasts (at least 60 seconds). A result that cannot be stored (not
   JSON, too large) fails the job with that reason.
-- **Failure text is always accepted.** An empty error becomes `Job failed` and
-  anything longer than 2048 characters is truncated (the API rejects both).
+- **A stop does not start new work.** A job that was claimed but not begun when
+  the stop came (a claim still in flight) is given back with `release`: another
+  worker can have it at once and no retry is counted. It raises no event. A
+  server older than 0.1.134 cannot release, so such a job waits for the end of
+  its lease there. A job already announced with `job:claimed` is run.
+- **Failure text is always accepted.** An empty error becomes `Job failed` and a
+  long one is cut to 4096 bytes, which is what the API stores.
 - **Numbers keep their precision.** Payload and result numbers are `float64`,
   except an integer too large for a `float64` (above 2^53, such as a Discord
   ID), which arrives as a `json.Number`: `n.Int64()`.
+
+`client.Workers().ListPage(ctx, &resources.ListWorkersParams{Limit: ptr(100)})`
+returns one page and `HasMore`; `ListSummaries` returns the first 100.
 
 `client.Workers().Get` and `ListSummaries` report each worker's
 `JobsProcessed` (jobs it completed) and `JobsFailed` (failures it reported;
 jobs released because a lease expired are not counted).
 
-`WorkerID` is optional. **Worker ids are one namespace shared by every Spooled
-customer, so an id must be unique to you:** a fixed name such as `worker-1` or a
-bare hostname (`os.Getenv("HOSTNAME")`, `worker-0` in a StatefulSet) may already
-belong to another organization, and registration then fails with `409`
-(`*spooled.ConflictError`, "This worker_id cannot be used"). Leave it empty and
-the server generates a unique id on every `Start`.
+`WorkerID` is optional. Worker ids belong to your organization (API 0.1.134 or
+later; before that, all customers shared them). Leave it empty and the server
+generates a unique id on every `Start`. Give each process that runs at the same
+time an id of its own.
 
 A pinned id must be 1-128 characters from `[A-Za-z0-9._-]`, and keeping it the
 same across restarts makes registration an upsert, so the process reclaims one
 worker row. Without one, each restart leaves the previous row occupying your
-plan's worker cap until the stale-worker reaper clears it (roughly two minutes)
-- long enough for a crash-looping worker on a tight plan to hit
+plan's worker cap until it has been silent for 90 seconds (two minutes before
+API 0.1.135) - long enough for a crash-looping worker on a tight plan to hit
 `429 QUOTA_EXCEEDED` on its own registrations. To pin one, build it from a
 prefix, the hostname and a random suffix, generate it once, and keep it in your
 deployment config (an environment variable such as `WORKER_ID`):
@@ -681,6 +698,10 @@ dial options and status codes), is also named `grpc`.
   payload (an array, string or number) arrives over gRPC with an empty one. Use
   the REST API for such payloads; REST keeps them exactly.
 - `RegisterWorker` takes an optional stable `WorkerID`, like the REST worker.
+- `Release` gives a dequeued job back without running it, with no retry counted:
+  `client.Release(ctx, &spooledgrpc.ReleaseRequest{JobID: job.ID, WorkerID: workerID, LeaseID: job.LeaseID})`.
+  A server older than 0.1.134 answers `Unimplemented`; a lost lease, or a second
+  release, is `FailedPrecondition`.
 
 ```go
 import spooledgrpc "github.com/spooled-cloud/spooled-sdk-go/spooled/grpc"
@@ -699,8 +720,7 @@ resp, err := client.Enqueue(ctx, &spooledgrpc.EnqueueRequest{
 })
 fmt.Printf("Job ID: %s\n", resp.JobID)
 
-// Register a worker. Leave WorkerID empty: worker ids are global across all
-// Spooled customers, so a fixed one such as "worker-1" may already be taken.
+// Register a worker. With WorkerID empty the server assigns an id.
 host, _ := os.Hostname()
 reg, err := client.RegisterWorker(ctx, &spooledgrpc.RegisterWorkerRequest{
     QueueName: "high-throughput",
@@ -785,8 +805,9 @@ alerts, err := client.Webhooks().Create(ctx, &resources.CreateOutgoingWebhookReq
 Events: `job.created`, `job.started`, `job.completed`, `job.failed`,
 `job.cancelled`, `job.deadlettered`, `job.retried`, `queue.paused`,
 `queue.resumed`, `worker.registered`, `worker.deregistered`,
-`schedule.triggered`, `workflow.completed` and `workflow.failed`
-(`resources.WebhookEvent*`). Event, format and status fields are string types,
+`schedule.triggered`, `workflow.completed`, `workflow.failed` and
+`workflow.cancelled` (API 0.1.135; the same body as `workflow.failed`, with
+status `cancelled`) (`resources.WebhookEvent*`). Event, format and status fields are string types,
 so a value a newer API adds decodes as its name instead of failing; compare with
 the constants rather than switching exhaustively.
 

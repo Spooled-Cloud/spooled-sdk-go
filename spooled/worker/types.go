@@ -29,10 +29,9 @@ type Options struct {
 	// upserts a single worker row, so a restarting process reclaims its
 	// identity. Leave it empty and the server mints a fresh UUID on every
 	// Start, which leaves the previous row occupying the plan worker cap
-	// until the stale-worker reaper clears it (roughly two minutes).
-	// Worker ids are global across all Spooled organizations, so pick one
-	// nobody else can: a fixed name such as "worker-1" or a bare hostname may
-	// already be taken, and registration then fails with 409.
+	// until it has been silent for 90 seconds.
+	// Worker ids belong to your organization (API 0.1.134 or later); processes
+	// that run at the same time need different ones.
 	WorkerID string
 	// Hostname is the worker hostname (default: auto-detected)
 	Hostname string

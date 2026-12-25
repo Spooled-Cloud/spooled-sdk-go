@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-24
+### Upgrading
+
+- A worker no longer runs a job whose claim was answered after the stop began: it
+  gives it back to the queue. On a server older than 0.1.134, which cannot do
+  that, the job waits for the end of its lease and counts a retry.
+- `resources.MaxFailureMessageLength` is now 4096 and counts bytes, not
+  characters. A long text of non-ASCII characters is therefore cut earlier than
+  before, at what the API stores.
+- `Workers().ListSummaries` and `List` still return the first 100 workers. From
+  API 0.1.135 `ListPage` returns the others.
+
+### Added
+
+- `Jobs().Release` and the gRPC client's `Release`: give a claimed job back
+  without running it, with no retry counted (API 0.1.134 or later). The
+  generated interface `pb.QueueServiceClient` is unchanged; call the RPC through
+  `grpc.Client`.
+- `Workers().ListPage` with `limit`, `offset` and `HasMore`.
+- The webhook event `workflow.cancelled`, `Schedule.LastRunStatus` and
+  `types.JobSummary.UpdatedAt` (API 0.1.135).
+
+### Changed
+
+- At a stop the worker gives back the jobs it has claimed and not begun.
+
+### Fixed
+
+- The documentation said that worker ids are shared by all customers; since API
+  0.1.134 they belong to your organization.
+- A failure message is cut at 4096 bytes, without splitting a character, instead
+  of at 2048 characters.
+- An SSE stream that froze after an early event, before the first regular sign
+  from the server, was not noticed.
+- The gRPC client's methods return an error for a nil request instead of
+  panicking.
+
 ## [1.8.0] - 2026-12-24
 
 ### Upgrading
@@ -1138,4 +1175,4 @@ fields several of these now read.
 [1.0.3]: https://github.com/spooled-cloud/spooled-sdk-go/releases/tag/v1.0.3
 [1.0.2]: https://github.com/spooled-cloud/spooled-sdk-go/releases/tag/v1.0.2
 [1.0.0]: https://github.com/spooled-cloud/spooled-sdk-go/releases/tag/v1.0.0
-[Unreleased]: https://github.com/spooled-cloud/spooled-sdk-go/compare/v1.8.0...HEAD
+[Unreleased]: https://github.com/spooled-cloud/spooled-sdk-go/compare/v1.9.0...HEAD

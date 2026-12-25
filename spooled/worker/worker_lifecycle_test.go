@@ -118,6 +118,8 @@ func (f *fakeAPI) order() []string {
 			out = append(out, "complete")
 		case strings.HasSuffix(c.Path, "/fail"):
 			out = append(out, "fail")
+		case strings.HasSuffix(c.Path, "/release"):
+			out = append(out, "release")
 		case strings.HasSuffix(c.Path, "/deregister"):
 			out = append(out, "deregister")
 		}
@@ -536,8 +538,8 @@ func TestWorker_FailureTextIsAlwaysAcceptable(t *testing.T) {
 		t.Errorf("empty error sent as %q, want %q", got, "Job failed")
 	}
 	long := errorOf(api.to("/jobs/long/fail")[0])
-	if n := len([]rune(long)); n != 2048 {
-		t.Errorf("long error sent with %d characters, want 2048", n)
+	if n := len(long); n > 4096 || n < 4094 {
+		t.Errorf("long error sent with %d bytes, want the 4096 the API stores, less at most a part character", n)
 	}
 	if !strings.HasPrefix(long, "upstream said:") {
 		t.Errorf("long error was not truncated from the end: %.30q", long)

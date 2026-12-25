@@ -51,6 +51,9 @@ const (
 	// stopGrace is how long Stop lets a request in flight finish whose answer it
 	// needs: a claim (its jobs are leased to this worker) or the registration.
 	stopGrace = 10 * time.Second
+	// releaseTimeout bounds giving back one job at a stop, retries included. The
+	// shutdown timeout ends it sooner.
+	releaseTimeout = 5 * time.Second
 	// maxClaimBatch is the largest limit POST /jobs/claim accepts.
 	maxClaimBatch = 100
 	// minLeaseSecs and maxLeaseSecs are the lease lengths POST /jobs/claim accepts.
@@ -726,15 +729,41 @@ func (w *Worker) poll() (backlog, asked bool) {
 		return false, true
 	}
 
-	// Jobs the claim returned are leased to this worker, so they are run even if
-	// shutdown began while the claim was in flight.
+	// Jobs the claim returned are leased to this worker. Those whose handler has
+	// not begun when a stop does are given back; without a lease id that is not
+	// possible, and they are run.
 	for _, job := range result.Jobs {
+		if w.ctx.Err() != nil && job.LeaseID != nil {
+			w.giveBack(job, workerID)
+			continue
+		}
 		w.processJob(job, sent)
 	}
 
 	budget := result.RateLimit
 	return len(result.Jobs) == limit && budget != nil && 2*budget.Remaining >= budget.Limit &&
 		(w.throttledAt.IsZero() || time.Since(w.throttledAt) >= throttlePause), true
+}
+
+// giveBack releases a job that was claimed and will not be run, so that another
+// worker can have it at once. It is done beside the drain, which waits for it
+// and ends it when the shutdown timeout expires. A server that cannot release
+// (older than 0.1.134) or no longer counts the job as this worker's leaves it to
+// the end of the lease.
+func (w *Worker) giveBack(job resources.ClaimedJob, workerID string) {
+	parent := w.child(&w.jobsCtx)
+	w.jobWG.Add(1)
+	go func() {
+		defer w.jobWG.Done()
+		ctx, cancel := context.WithTimeout(parent, releaseTimeout)
+		defer cancel()
+		err := w.jobs.Release(ctx, job.ID, &resources.ReleaseJobRequest{WorkerID: workerID, LeaseID: job.LeaseID})
+		if err != nil {
+			w.log("Job %s was not released: %v", job.ID, err)
+			return
+		}
+		w.log("Job released without being run: id=%s", job.ID)
+	}()
 }
 
 // processJob runs a job that a claim sent at that time returned.
@@ -972,8 +1001,8 @@ func (w *Worker) reportCompletion(aj *activeJob, result map[string]any, duration
 // reportFailure sends the failure for a job whose settlement the caller already
 // claimed with beginSettle, and ends that settlement.
 func (w *Worker) reportFailure(aj *activeJob, jobErr error, duration time.Duration) {
-	// FailWithResponse coerces the text: an empty message or one over 2048
-	// characters is rejected by the API and would leave the job processing.
+	// FailWithResponse coerces the text: an empty message becomes "Job failed" and
+	// a long one is cut to what the API stores.
 	response := &resources.FailJobResponse{}
 	err := w.acknowledge(aj, func(ctx context.Context) error {
 		answer, err := w.jobs.FailWithResponse(ctx, aj.jobID, &resources.FailJobRequest{

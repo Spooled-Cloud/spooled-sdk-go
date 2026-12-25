@@ -931,6 +931,113 @@ func (x *RenewLeaseResponse) GetNewExpiresAt() *timestamppb.Timestamp {
 	return nil
 }
 
+// Release Request
+type ReleaseRequest struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	JobId    string                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
+	WorkerId string                 `protobuf:"bytes,2,opt,name=worker_id,json=workerId,proto3" json:"worker_id,omitempty"`
+	// Fencing token of the claim (required)
+	LeaseId       string `protobuf:"bytes,3,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReleaseRequest) Reset() {
+	*x = ReleaseRequest{}
+	mi := &file_spooled_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReleaseRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReleaseRequest) ProtoMessage() {}
+
+func (x *ReleaseRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_spooled_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReleaseRequest.ProtoReflect.Descriptor instead.
+func (*ReleaseRequest) Descriptor() ([]byte, []int) {
+	return file_spooled_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *ReleaseRequest) GetJobId() string {
+	if x != nil {
+		return x.JobId
+	}
+	return ""
+}
+
+func (x *ReleaseRequest) GetWorkerId() string {
+	if x != nil {
+		return x.WorkerId
+	}
+	return ""
+}
+
+func (x *ReleaseRequest) GetLeaseId() string {
+	if x != nil {
+		return x.LeaseId
+	}
+	return ""
+}
+
+// Release Response
+type ReleaseResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Success       bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReleaseResponse) Reset() {
+	*x = ReleaseResponse{}
+	mi := &file_spooled_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReleaseResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReleaseResponse) ProtoMessage() {}
+
+func (x *ReleaseResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_spooled_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReleaseResponse.ProtoReflect.Descriptor instead.
+func (*ReleaseResponse) Descriptor() ([]byte, []int) {
+	return file_spooled_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *ReleaseResponse) GetSuccess() bool {
+	if x != nil {
+		return x.Success
+	}
+	return false
+}
+
 // Get Job Request
 type GetJobRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -941,7 +1048,7 @@ type GetJobRequest struct {
 
 func (x *GetJobRequest) Reset() {
 	*x = GetJobRequest{}
-	mi := &file_spooled_proto_msgTypes[11]
+	mi := &file_spooled_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -953,7 +1060,7 @@ func (x *GetJobRequest) String() string {
 func (*GetJobRequest) ProtoMessage() {}
 
 func (x *GetJobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_spooled_proto_msgTypes[11]
+	mi := &file_spooled_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -966,7 +1073,7 @@ func (x *GetJobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetJobRequest.ProtoReflect.Descriptor instead.
 func (*GetJobRequest) Descriptor() ([]byte, []int) {
-	return file_spooled_proto_rawDescGZIP(), []int{11}
+	return file_spooled_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *GetJobRequest) GetJobId() string {
@@ -986,7 +1093,7 @@ type GetJobResponse struct {
 
 func (x *GetJobResponse) Reset() {
 	*x = GetJobResponse{}
-	mi := &file_spooled_proto_msgTypes[12]
+	mi := &file_spooled_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -998,7 +1105,7 @@ func (x *GetJobResponse) String() string {
 func (*GetJobResponse) ProtoMessage() {}
 
 func (x *GetJobResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_spooled_proto_msgTypes[12]
+	mi := &file_spooled_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1011,7 +1118,7 @@ func (x *GetJobResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetJobResponse.ProtoReflect.Descriptor instead.
 func (*GetJobResponse) Descriptor() ([]byte, []int) {
-	return file_spooled_proto_rawDescGZIP(), []int{12}
+	return file_spooled_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *GetJobResponse) GetJob() *Job {
@@ -1031,7 +1138,7 @@ type GetQueueStatsRequest struct {
 
 func (x *GetQueueStatsRequest) Reset() {
 	*x = GetQueueStatsRequest{}
-	mi := &file_spooled_proto_msgTypes[13]
+	mi := &file_spooled_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1043,7 +1150,7 @@ func (x *GetQueueStatsRequest) String() string {
 func (*GetQueueStatsRequest) ProtoMessage() {}
 
 func (x *GetQueueStatsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_spooled_proto_msgTypes[13]
+	mi := &file_spooled_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1056,7 +1163,7 @@ func (x *GetQueueStatsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetQueueStatsRequest.ProtoReflect.Descriptor instead.
 func (*GetQueueStatsRequest) Descriptor() ([]byte, []int) {
-	return file_spooled_proto_rawDescGZIP(), []int{13}
+	return file_spooled_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *GetQueueStatsRequest) GetQueueName() string {
@@ -1084,7 +1191,7 @@ type GetQueueStatsResponse struct {
 
 func (x *GetQueueStatsResponse) Reset() {
 	*x = GetQueueStatsResponse{}
-	mi := &file_spooled_proto_msgTypes[14]
+	mi := &file_spooled_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1096,7 +1203,7 @@ func (x *GetQueueStatsResponse) String() string {
 func (*GetQueueStatsResponse) ProtoMessage() {}
 
 func (x *GetQueueStatsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_spooled_proto_msgTypes[14]
+	mi := &file_spooled_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1109,7 +1216,7 @@ func (x *GetQueueStatsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetQueueStatsResponse.ProtoReflect.Descriptor instead.
 func (*GetQueueStatsResponse) Descriptor() ([]byte, []int) {
-	return file_spooled_proto_rawDescGZIP(), []int{14}
+	return file_spooled_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *GetQueueStatsResponse) GetQueueName() string {
@@ -1187,7 +1294,7 @@ type StreamJobsRequest struct {
 
 func (x *StreamJobsRequest) Reset() {
 	*x = StreamJobsRequest{}
-	mi := &file_spooled_proto_msgTypes[15]
+	mi := &file_spooled_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1199,7 +1306,7 @@ func (x *StreamJobsRequest) String() string {
 func (*StreamJobsRequest) ProtoMessage() {}
 
 func (x *StreamJobsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_spooled_proto_msgTypes[15]
+	mi := &file_spooled_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1212,7 +1319,7 @@ func (x *StreamJobsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamJobsRequest.ProtoReflect.Descriptor instead.
 func (*StreamJobsRequest) Descriptor() ([]byte, []int) {
-	return file_spooled_proto_rawDescGZIP(), []int{15}
+	return file_spooled_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *StreamJobsRequest) GetQueueName() string {
@@ -1252,7 +1359,7 @@ type ProcessRequest struct {
 
 func (x *ProcessRequest) Reset() {
 	*x = ProcessRequest{}
-	mi := &file_spooled_proto_msgTypes[16]
+	mi := &file_spooled_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1264,7 +1371,7 @@ func (x *ProcessRequest) String() string {
 func (*ProcessRequest) ProtoMessage() {}
 
 func (x *ProcessRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_spooled_proto_msgTypes[16]
+	mi := &file_spooled_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1277,7 +1384,7 @@ func (x *ProcessRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProcessRequest.ProtoReflect.Descriptor instead.
 func (*ProcessRequest) Descriptor() ([]byte, []int) {
-	return file_spooled_proto_rawDescGZIP(), []int{16}
+	return file_spooled_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *ProcessRequest) GetRequest() isProcessRequest_Request {
@@ -1368,7 +1475,7 @@ type ProcessResponse struct {
 
 func (x *ProcessResponse) Reset() {
 	*x = ProcessResponse{}
-	mi := &file_spooled_proto_msgTypes[17]
+	mi := &file_spooled_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1380,7 +1487,7 @@ func (x *ProcessResponse) String() string {
 func (*ProcessResponse) ProtoMessage() {}
 
 func (x *ProcessResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_spooled_proto_msgTypes[17]
+	mi := &file_spooled_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1393,7 +1500,7 @@ func (x *ProcessResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProcessResponse.ProtoReflect.Descriptor instead.
 func (*ProcessResponse) Descriptor() ([]byte, []int) {
-	return file_spooled_proto_rawDescGZIP(), []int{17}
+	return file_spooled_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *ProcessResponse) GetResponse() isProcessResponse_Response {
@@ -1493,7 +1600,7 @@ type ErrorResponse struct {
 
 func (x *ErrorResponse) Reset() {
 	*x = ErrorResponse{}
-	mi := &file_spooled_proto_msgTypes[18]
+	mi := &file_spooled_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1505,7 +1612,7 @@ func (x *ErrorResponse) String() string {
 func (*ErrorResponse) ProtoMessage() {}
 
 func (x *ErrorResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_spooled_proto_msgTypes[18]
+	mi := &file_spooled_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1518,7 +1625,7 @@ func (x *ErrorResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ErrorResponse.ProtoReflect.Descriptor instead.
 func (*ErrorResponse) Descriptor() ([]byte, []int) {
-	return file_spooled_proto_rawDescGZIP(), []int{18}
+	return file_spooled_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *ErrorResponse) GetCode() string {
@@ -1552,7 +1659,7 @@ type RegisterWorkerRequest struct {
 	// server updates that worker instead of adding one, so a restarting worker
 	// does not count twice against the plan's worker limit. Omitted or empty:
 	// the server assigns a new id. 1-128 characters: letters, digits, `-`,
-	// `_`, `.`. An id another organization already uses returns ALREADY_EXISTS.
+	// `_`, `.`. Unique within your organization.
 	WorkerId      *string `protobuf:"bytes,7,opt,name=worker_id,json=workerId,proto3,oneof" json:"worker_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1560,7 +1667,7 @@ type RegisterWorkerRequest struct {
 
 func (x *RegisterWorkerRequest) Reset() {
 	*x = RegisterWorkerRequest{}
-	mi := &file_spooled_proto_msgTypes[19]
+	mi := &file_spooled_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1572,7 +1679,7 @@ func (x *RegisterWorkerRequest) String() string {
 func (*RegisterWorkerRequest) ProtoMessage() {}
 
 func (x *RegisterWorkerRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_spooled_proto_msgTypes[19]
+	mi := &file_spooled_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1585,7 +1692,7 @@ func (x *RegisterWorkerRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegisterWorkerRequest.ProtoReflect.Descriptor instead.
 func (*RegisterWorkerRequest) Descriptor() ([]byte, []int) {
-	return file_spooled_proto_rawDescGZIP(), []int{19}
+	return file_spooled_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *RegisterWorkerRequest) GetQueueName() string {
@@ -1649,7 +1756,7 @@ type RegisterWorkerResponse struct {
 
 func (x *RegisterWorkerResponse) Reset() {
 	*x = RegisterWorkerResponse{}
-	mi := &file_spooled_proto_msgTypes[20]
+	mi := &file_spooled_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1661,7 +1768,7 @@ func (x *RegisterWorkerResponse) String() string {
 func (*RegisterWorkerResponse) ProtoMessage() {}
 
 func (x *RegisterWorkerResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_spooled_proto_msgTypes[20]
+	mi := &file_spooled_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1674,7 +1781,7 @@ func (x *RegisterWorkerResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegisterWorkerResponse.ProtoReflect.Descriptor instead.
 func (*RegisterWorkerResponse) Descriptor() ([]byte, []int) {
-	return file_spooled_proto_rawDescGZIP(), []int{20}
+	return file_spooled_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *RegisterWorkerResponse) GetWorkerId() string {
@@ -1716,7 +1823,7 @@ type HeartbeatRequest struct {
 
 func (x *HeartbeatRequest) Reset() {
 	*x = HeartbeatRequest{}
-	mi := &file_spooled_proto_msgTypes[21]
+	mi := &file_spooled_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1728,7 +1835,7 @@ func (x *HeartbeatRequest) String() string {
 func (*HeartbeatRequest) ProtoMessage() {}
 
 func (x *HeartbeatRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_spooled_proto_msgTypes[21]
+	mi := &file_spooled_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1741,7 +1848,7 @@ func (x *HeartbeatRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartbeatRequest.ProtoReflect.Descriptor instead.
 func (*HeartbeatRequest) Descriptor() ([]byte, []int) {
-	return file_spooled_proto_rawDescGZIP(), []int{21}
+	return file_spooled_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *HeartbeatRequest) GetWorkerId() string {
@@ -1783,7 +1890,7 @@ type HeartbeatResponse struct {
 
 func (x *HeartbeatResponse) Reset() {
 	*x = HeartbeatResponse{}
-	mi := &file_spooled_proto_msgTypes[22]
+	mi := &file_spooled_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1795,7 +1902,7 @@ func (x *HeartbeatResponse) String() string {
 func (*HeartbeatResponse) ProtoMessage() {}
 
 func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_spooled_proto_msgTypes[22]
+	mi := &file_spooled_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1808,7 +1915,7 @@ func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartbeatResponse.ProtoReflect.Descriptor instead.
 func (*HeartbeatResponse) Descriptor() ([]byte, []int) {
-	return file_spooled_proto_rawDescGZIP(), []int{22}
+	return file_spooled_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *HeartbeatResponse) GetAcknowledged() bool {
@@ -1835,7 +1942,7 @@ type DeregisterRequest struct {
 
 func (x *DeregisterRequest) Reset() {
 	*x = DeregisterRequest{}
-	mi := &file_spooled_proto_msgTypes[23]
+	mi := &file_spooled_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1847,7 +1954,7 @@ func (x *DeregisterRequest) String() string {
 func (*DeregisterRequest) ProtoMessage() {}
 
 func (x *DeregisterRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_spooled_proto_msgTypes[23]
+	mi := &file_spooled_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1860,7 +1967,7 @@ func (x *DeregisterRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeregisterRequest.ProtoReflect.Descriptor instead.
 func (*DeregisterRequest) Descriptor() ([]byte, []int) {
-	return file_spooled_proto_rawDescGZIP(), []int{23}
+	return file_spooled_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *DeregisterRequest) GetWorkerId() string {
@@ -1880,7 +1987,7 @@ type DeregisterResponse struct {
 
 func (x *DeregisterResponse) Reset() {
 	*x = DeregisterResponse{}
-	mi := &file_spooled_proto_msgTypes[24]
+	mi := &file_spooled_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1892,7 +1999,7 @@ func (x *DeregisterResponse) String() string {
 func (*DeregisterResponse) ProtoMessage() {}
 
 func (x *DeregisterResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_spooled_proto_msgTypes[24]
+	mi := &file_spooled_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1905,7 +2012,7 @@ func (x *DeregisterResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeregisterResponse.ProtoReflect.Descriptor instead.
 func (*DeregisterResponse) Descriptor() ([]byte, []int) {
-	return file_spooled_proto_rawDescGZIP(), []int{24}
+	return file_spooled_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *DeregisterResponse) GetSuccess() bool {
@@ -1999,7 +2106,13 @@ const file_spooled_proto_rawDesc = "" +
 	"\blease_id\x18\x04 \x01(\tR\aleaseId\"p\n" +
 	"\x12RenewLeaseResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12@\n" +
-	"\x0enew_expires_at\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\fnewExpiresAt\"&\n" +
+	"\x0enew_expires_at\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\fnewExpiresAt\"_\n" +
+	"\x0eReleaseRequest\x12\x15\n" +
+	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x1b\n" +
+	"\tworker_id\x18\x02 \x01(\tR\bworkerId\x12\x19\n" +
+	"\blease_id\x18\x03 \x01(\tR\aleaseId\"+\n" +
+	"\x0fReleaseResponse\x12\x18\n" +
+	"\asuccess\x18\x01 \x01(\bR\asuccess\"&\n" +
 	"\rGetJobRequest\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\tR\x05jobId\"3\n" +
 	"\x0eGetJobResponse\x12!\n" +
@@ -2089,14 +2202,15 @@ const file_spooled_proto_rawDesc = "" +
 	"\x14JOB_STATUS_COMPLETED\x10\x04\x12\x15\n" +
 	"\x11JOB_STATUS_FAILED\x10\x05\x12\x19\n" +
 	"\x15JOB_STATUS_DEADLETTER\x10\x06\x12\x18\n" +
-	"\x14JOB_STATUS_CANCELLED\x10\a2\x88\x05\n" +
+	"\x14JOB_STATUS_CANCELLED\x10\a2\xcc\x05\n" +
 	"\fQueueService\x12B\n" +
 	"\aEnqueue\x12\x1a.spooled.v1.EnqueueRequest\x1a\x1b.spooled.v1.EnqueueResponse\x12B\n" +
 	"\aDequeue\x12\x1a.spooled.v1.DequeueRequest\x1a\x1b.spooled.v1.DequeueResponse\x12E\n" +
 	"\bComplete\x12\x1b.spooled.v1.CompleteRequest\x1a\x1c.spooled.v1.CompleteResponse\x129\n" +
 	"\x04Fail\x12\x17.spooled.v1.FailRequest\x1a\x18.spooled.v1.FailResponse\x12K\n" +
 	"\n" +
-	"RenewLease\x12\x1d.spooled.v1.RenewLeaseRequest\x1a\x1e.spooled.v1.RenewLeaseResponse\x12?\n" +
+	"RenewLease\x12\x1d.spooled.v1.RenewLeaseRequest\x1a\x1e.spooled.v1.RenewLeaseResponse\x12B\n" +
+	"\aRelease\x12\x1a.spooled.v1.ReleaseRequest\x1a\x1b.spooled.v1.ReleaseResponse\x12?\n" +
 	"\x06GetJob\x12\x19.spooled.v1.GetJobRequest\x1a\x1a.spooled.v1.GetJobResponse\x12T\n" +
 	"\rGetQueueStats\x12 .spooled.v1.GetQueueStatsRequest\x1a!.spooled.v1.GetQueueStatsResponse\x12>\n" +
 	"\n" +
@@ -2121,7 +2235,7 @@ func file_spooled_proto_rawDescGZIP() []byte {
 }
 
 var file_spooled_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_spooled_proto_msgTypes = make([]protoimpl.MessageInfo, 28)
+var file_spooled_proto_msgTypes = make([]protoimpl.MessageInfo, 30)
 var file_spooled_proto_goTypes = []any{
 	(JobStatus)(0),                 // 0: spooled.v1.JobStatus
 	(*Job)(nil),                    // 1: spooled.v1.Job
@@ -2135,41 +2249,43 @@ var file_spooled_proto_goTypes = []any{
 	(*FailResponse)(nil),           // 9: spooled.v1.FailResponse
 	(*RenewLeaseRequest)(nil),      // 10: spooled.v1.RenewLeaseRequest
 	(*RenewLeaseResponse)(nil),     // 11: spooled.v1.RenewLeaseResponse
-	(*GetJobRequest)(nil),          // 12: spooled.v1.GetJobRequest
-	(*GetJobResponse)(nil),         // 13: spooled.v1.GetJobResponse
-	(*GetQueueStatsRequest)(nil),   // 14: spooled.v1.GetQueueStatsRequest
-	(*GetQueueStatsResponse)(nil),  // 15: spooled.v1.GetQueueStatsResponse
-	(*StreamJobsRequest)(nil),      // 16: spooled.v1.StreamJobsRequest
-	(*ProcessRequest)(nil),         // 17: spooled.v1.ProcessRequest
-	(*ProcessResponse)(nil),        // 18: spooled.v1.ProcessResponse
-	(*ErrorResponse)(nil),          // 19: spooled.v1.ErrorResponse
-	(*RegisterWorkerRequest)(nil),  // 20: spooled.v1.RegisterWorkerRequest
-	(*RegisterWorkerResponse)(nil), // 21: spooled.v1.RegisterWorkerResponse
-	(*HeartbeatRequest)(nil),       // 22: spooled.v1.HeartbeatRequest
-	(*HeartbeatResponse)(nil),      // 23: spooled.v1.HeartbeatResponse
-	(*DeregisterRequest)(nil),      // 24: spooled.v1.DeregisterRequest
-	(*DeregisterResponse)(nil),     // 25: spooled.v1.DeregisterResponse
-	nil,                            // 26: spooled.v1.EnqueueRequest.TagsEntry
-	nil,                            // 27: spooled.v1.RegisterWorkerRequest.MetadataEntry
-	nil,                            // 28: spooled.v1.HeartbeatRequest.MetadataEntry
-	(*structpb.Struct)(nil),        // 29: google.protobuf.Struct
-	(*timestamppb.Timestamp)(nil),  // 30: google.protobuf.Timestamp
+	(*ReleaseRequest)(nil),         // 12: spooled.v1.ReleaseRequest
+	(*ReleaseResponse)(nil),        // 13: spooled.v1.ReleaseResponse
+	(*GetJobRequest)(nil),          // 14: spooled.v1.GetJobRequest
+	(*GetJobResponse)(nil),         // 15: spooled.v1.GetJobResponse
+	(*GetQueueStatsRequest)(nil),   // 16: spooled.v1.GetQueueStatsRequest
+	(*GetQueueStatsResponse)(nil),  // 17: spooled.v1.GetQueueStatsResponse
+	(*StreamJobsRequest)(nil),      // 18: spooled.v1.StreamJobsRequest
+	(*ProcessRequest)(nil),         // 19: spooled.v1.ProcessRequest
+	(*ProcessResponse)(nil),        // 20: spooled.v1.ProcessResponse
+	(*ErrorResponse)(nil),          // 21: spooled.v1.ErrorResponse
+	(*RegisterWorkerRequest)(nil),  // 22: spooled.v1.RegisterWorkerRequest
+	(*RegisterWorkerResponse)(nil), // 23: spooled.v1.RegisterWorkerResponse
+	(*HeartbeatRequest)(nil),       // 24: spooled.v1.HeartbeatRequest
+	(*HeartbeatResponse)(nil),      // 25: spooled.v1.HeartbeatResponse
+	(*DeregisterRequest)(nil),      // 26: spooled.v1.DeregisterRequest
+	(*DeregisterResponse)(nil),     // 27: spooled.v1.DeregisterResponse
+	nil,                            // 28: spooled.v1.EnqueueRequest.TagsEntry
+	nil,                            // 29: spooled.v1.RegisterWorkerRequest.MetadataEntry
+	nil,                            // 30: spooled.v1.HeartbeatRequest.MetadataEntry
+	(*structpb.Struct)(nil),        // 31: google.protobuf.Struct
+	(*timestamppb.Timestamp)(nil),  // 32: google.protobuf.Timestamp
 }
 var file_spooled_proto_depIdxs = []int32{
 	0,  // 0: spooled.v1.Job.status:type_name -> spooled.v1.JobStatus
-	29, // 1: spooled.v1.Job.payload:type_name -> google.protobuf.Struct
-	29, // 2: spooled.v1.Job.result:type_name -> google.protobuf.Struct
-	30, // 3: spooled.v1.Job.created_at:type_name -> google.protobuf.Timestamp
-	30, // 4: spooled.v1.Job.scheduled_at:type_name -> google.protobuf.Timestamp
-	30, // 5: spooled.v1.Job.started_at:type_name -> google.protobuf.Timestamp
-	30, // 6: spooled.v1.Job.completed_at:type_name -> google.protobuf.Timestamp
-	30, // 7: spooled.v1.Job.lease_expires_at:type_name -> google.protobuf.Timestamp
-	29, // 8: spooled.v1.EnqueueRequest.payload:type_name -> google.protobuf.Struct
-	30, // 9: spooled.v1.EnqueueRequest.scheduled_at:type_name -> google.protobuf.Timestamp
-	26, // 10: spooled.v1.EnqueueRequest.tags:type_name -> spooled.v1.EnqueueRequest.TagsEntry
+	31, // 1: spooled.v1.Job.payload:type_name -> google.protobuf.Struct
+	31, // 2: spooled.v1.Job.result:type_name -> google.protobuf.Struct
+	32, // 3: spooled.v1.Job.created_at:type_name -> google.protobuf.Timestamp
+	32, // 4: spooled.v1.Job.scheduled_at:type_name -> google.protobuf.Timestamp
+	32, // 5: spooled.v1.Job.started_at:type_name -> google.protobuf.Timestamp
+	32, // 6: spooled.v1.Job.completed_at:type_name -> google.protobuf.Timestamp
+	32, // 7: spooled.v1.Job.lease_expires_at:type_name -> google.protobuf.Timestamp
+	31, // 8: spooled.v1.EnqueueRequest.payload:type_name -> google.protobuf.Struct
+	32, // 9: spooled.v1.EnqueueRequest.scheduled_at:type_name -> google.protobuf.Timestamp
+	28, // 10: spooled.v1.EnqueueRequest.tags:type_name -> spooled.v1.EnqueueRequest.TagsEntry
 	1,  // 11: spooled.v1.DequeueResponse.jobs:type_name -> spooled.v1.Job
-	29, // 12: spooled.v1.CompleteRequest.result:type_name -> google.protobuf.Struct
-	30, // 13: spooled.v1.RenewLeaseResponse.new_expires_at:type_name -> google.protobuf.Timestamp
+	31, // 12: spooled.v1.CompleteRequest.result:type_name -> google.protobuf.Struct
+	32, // 13: spooled.v1.RenewLeaseResponse.new_expires_at:type_name -> google.protobuf.Timestamp
 	1,  // 14: spooled.v1.GetJobResponse.job:type_name -> spooled.v1.Job
 	4,  // 15: spooled.v1.ProcessRequest.dequeue:type_name -> spooled.v1.DequeueRequest
 	6,  // 16: spooled.v1.ProcessRequest.complete:type_name -> spooled.v1.CompleteRequest
@@ -2179,35 +2295,37 @@ var file_spooled_proto_depIdxs = []int32{
 	7,  // 20: spooled.v1.ProcessResponse.complete:type_name -> spooled.v1.CompleteResponse
 	9,  // 21: spooled.v1.ProcessResponse.fail:type_name -> spooled.v1.FailResponse
 	11, // 22: spooled.v1.ProcessResponse.renew_lease:type_name -> spooled.v1.RenewLeaseResponse
-	19, // 23: spooled.v1.ProcessResponse.error:type_name -> spooled.v1.ErrorResponse
-	27, // 24: spooled.v1.RegisterWorkerRequest.metadata:type_name -> spooled.v1.RegisterWorkerRequest.MetadataEntry
-	28, // 25: spooled.v1.HeartbeatRequest.metadata:type_name -> spooled.v1.HeartbeatRequest.MetadataEntry
+	21, // 23: spooled.v1.ProcessResponse.error:type_name -> spooled.v1.ErrorResponse
+	29, // 24: spooled.v1.RegisterWorkerRequest.metadata:type_name -> spooled.v1.RegisterWorkerRequest.MetadataEntry
+	30, // 25: spooled.v1.HeartbeatRequest.metadata:type_name -> spooled.v1.HeartbeatRequest.MetadataEntry
 	2,  // 26: spooled.v1.QueueService.Enqueue:input_type -> spooled.v1.EnqueueRequest
 	4,  // 27: spooled.v1.QueueService.Dequeue:input_type -> spooled.v1.DequeueRequest
 	6,  // 28: spooled.v1.QueueService.Complete:input_type -> spooled.v1.CompleteRequest
 	8,  // 29: spooled.v1.QueueService.Fail:input_type -> spooled.v1.FailRequest
 	10, // 30: spooled.v1.QueueService.RenewLease:input_type -> spooled.v1.RenewLeaseRequest
-	12, // 31: spooled.v1.QueueService.GetJob:input_type -> spooled.v1.GetJobRequest
-	14, // 32: spooled.v1.QueueService.GetQueueStats:input_type -> spooled.v1.GetQueueStatsRequest
-	16, // 33: spooled.v1.QueueService.StreamJobs:input_type -> spooled.v1.StreamJobsRequest
-	17, // 34: spooled.v1.QueueService.ProcessJobs:input_type -> spooled.v1.ProcessRequest
-	20, // 35: spooled.v1.WorkerService.Register:input_type -> spooled.v1.RegisterWorkerRequest
-	22, // 36: spooled.v1.WorkerService.Heartbeat:input_type -> spooled.v1.HeartbeatRequest
-	24, // 37: spooled.v1.WorkerService.Deregister:input_type -> spooled.v1.DeregisterRequest
-	3,  // 38: spooled.v1.QueueService.Enqueue:output_type -> spooled.v1.EnqueueResponse
-	5,  // 39: spooled.v1.QueueService.Dequeue:output_type -> spooled.v1.DequeueResponse
-	7,  // 40: spooled.v1.QueueService.Complete:output_type -> spooled.v1.CompleteResponse
-	9,  // 41: spooled.v1.QueueService.Fail:output_type -> spooled.v1.FailResponse
-	11, // 42: spooled.v1.QueueService.RenewLease:output_type -> spooled.v1.RenewLeaseResponse
-	13, // 43: spooled.v1.QueueService.GetJob:output_type -> spooled.v1.GetJobResponse
-	15, // 44: spooled.v1.QueueService.GetQueueStats:output_type -> spooled.v1.GetQueueStatsResponse
-	1,  // 45: spooled.v1.QueueService.StreamJobs:output_type -> spooled.v1.Job
-	18, // 46: spooled.v1.QueueService.ProcessJobs:output_type -> spooled.v1.ProcessResponse
-	21, // 47: spooled.v1.WorkerService.Register:output_type -> spooled.v1.RegisterWorkerResponse
-	23, // 48: spooled.v1.WorkerService.Heartbeat:output_type -> spooled.v1.HeartbeatResponse
-	25, // 49: spooled.v1.WorkerService.Deregister:output_type -> spooled.v1.DeregisterResponse
-	38, // [38:50] is the sub-list for method output_type
-	26, // [26:38] is the sub-list for method input_type
+	12, // 31: spooled.v1.QueueService.Release:input_type -> spooled.v1.ReleaseRequest
+	14, // 32: spooled.v1.QueueService.GetJob:input_type -> spooled.v1.GetJobRequest
+	16, // 33: spooled.v1.QueueService.GetQueueStats:input_type -> spooled.v1.GetQueueStatsRequest
+	18, // 34: spooled.v1.QueueService.StreamJobs:input_type -> spooled.v1.StreamJobsRequest
+	19, // 35: spooled.v1.QueueService.ProcessJobs:input_type -> spooled.v1.ProcessRequest
+	22, // 36: spooled.v1.WorkerService.Register:input_type -> spooled.v1.RegisterWorkerRequest
+	24, // 37: spooled.v1.WorkerService.Heartbeat:input_type -> spooled.v1.HeartbeatRequest
+	26, // 38: spooled.v1.WorkerService.Deregister:input_type -> spooled.v1.DeregisterRequest
+	3,  // 39: spooled.v1.QueueService.Enqueue:output_type -> spooled.v1.EnqueueResponse
+	5,  // 40: spooled.v1.QueueService.Dequeue:output_type -> spooled.v1.DequeueResponse
+	7,  // 41: spooled.v1.QueueService.Complete:output_type -> spooled.v1.CompleteResponse
+	9,  // 42: spooled.v1.QueueService.Fail:output_type -> spooled.v1.FailResponse
+	11, // 43: spooled.v1.QueueService.RenewLease:output_type -> spooled.v1.RenewLeaseResponse
+	13, // 44: spooled.v1.QueueService.Release:output_type -> spooled.v1.ReleaseResponse
+	15, // 45: spooled.v1.QueueService.GetJob:output_type -> spooled.v1.GetJobResponse
+	17, // 46: spooled.v1.QueueService.GetQueueStats:output_type -> spooled.v1.GetQueueStatsResponse
+	1,  // 47: spooled.v1.QueueService.StreamJobs:output_type -> spooled.v1.Job
+	20, // 48: spooled.v1.QueueService.ProcessJobs:output_type -> spooled.v1.ProcessResponse
+	23, // 49: spooled.v1.WorkerService.Register:output_type -> spooled.v1.RegisterWorkerResponse
+	25, // 50: spooled.v1.WorkerService.Heartbeat:output_type -> spooled.v1.HeartbeatResponse
+	27, // 51: spooled.v1.WorkerService.Deregister:output_type -> spooled.v1.DeregisterResponse
+	39, // [39:52] is the sub-list for method output_type
+	26, // [26:39] is the sub-list for method input_type
 	26, // [26:26] is the sub-list for extension type_name
 	26, // [26:26] is the sub-list for extension extendee
 	0,  // [0:26] is the sub-list for field type_name
@@ -2218,27 +2336,27 @@ func file_spooled_proto_init() {
 	if File_spooled_proto != nil {
 		return
 	}
-	file_spooled_proto_msgTypes[16].OneofWrappers = []any{
+	file_spooled_proto_msgTypes[18].OneofWrappers = []any{
 		(*ProcessRequest_Dequeue)(nil),
 		(*ProcessRequest_Complete)(nil),
 		(*ProcessRequest_Fail)(nil),
 		(*ProcessRequest_RenewLease)(nil),
 	}
-	file_spooled_proto_msgTypes[17].OneofWrappers = []any{
+	file_spooled_proto_msgTypes[19].OneofWrappers = []any{
 		(*ProcessResponse_Job)(nil),
 		(*ProcessResponse_Complete)(nil),
 		(*ProcessResponse_Fail)(nil),
 		(*ProcessResponse_RenewLease)(nil),
 		(*ProcessResponse_Error)(nil),
 	}
-	file_spooled_proto_msgTypes[19].OneofWrappers = []any{}
+	file_spooled_proto_msgTypes[21].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_spooled_proto_rawDesc), len(file_spooled_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   28,
+			NumMessages:   30,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

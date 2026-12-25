@@ -47,6 +47,10 @@ const (
 	WebhookEventWorkflowCompleted WebhookEvent = "workflow.completed"
 	// WebhookEventWorkflowFailed fires when a workflow fails.
 	WebhookEventWorkflowFailed WebhookEvent = "workflow.failed"
+	// WebhookEventWorkflowCancelled fires once when a workflow is cancelled
+	// (API 0.1.135 or later). The body is that of workflow.failed, with status
+	// "cancelled".
+	WebhookEventWorkflowCancelled WebhookEvent = "workflow.cancelled"
 )
 
 // WebhookFormat is the body an outgoing webhook is delivered as.

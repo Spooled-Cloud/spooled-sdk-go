@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/spooled-cloud/spooled-sdk-go/internal/httpx"
 )
@@ -261,9 +262,11 @@ type JobsPage struct {
 // GET /jobs returns job summaries, not full jobs. Only these Job fields are
 // filled: ID, QueueName, Status, Priority, RetryCount (the summary's
 // attempt), MaxRetries, JobType (payload.job_type), LastError, CreatedAt,
-// ScheduledAt, StartedAt and CompletedAt. Payload, Result, Tags,
+// ScheduledAt, StartedAt, CompletedAt and UpdatedAt (API 0.1.135 or later).
+// Payload, Result, Tags,
 // OrganizationID, TimeoutSeconds, the lease, worker and workflow fields stay
-// nil or zero, and UpdatedAt is the zero time. Call Get for the full job.
+// nil or zero, and an older server leaves UpdatedAt the zero time. Call Get for
+// the full job.
 func (r *JobsResource) List(ctx context.Context, params *ListJobsParams) ([]Job, error) {
 	page, err := r.ListPage(ctx, params)
 	if err != nil {
@@ -619,36 +622,31 @@ type FailJobResponse struct {
 	NextRetryDelaySec *int  `json:"next_retry_delay_secs,omitempty"`
 }
 
-// MaxFailureMessageLength is the longest failure message POST /jobs/{id}/fail
-// accepts, counted in characters.
-const MaxFailureMessageLength = 2048
+// MaxFailureMessageLength is the longest failure message the API stores,
+// counted in bytes of its UTF-8 form. POST /jobs/{id}/fail takes a longer text
+// and cuts it there.
+const MaxFailureMessageLength = 4096
 
 // DefaultFailureMessage replaces an empty failure message.
 const DefaultFailureMessage = "Job failed"
 
-// CoerceFailureMessage makes a failure message acceptable to the API, which
-// rejects an empty one or one over MaxFailureMessageLength characters with a 400.
-// A rejected /fail leaves the job "processing" until its lease expires, so the
-// real error is lost and the retry is delayed by the whole lease.
+// CoerceFailureMessage prepares a failure message as the API will store it.
 //
-// An empty (or blank) message becomes "Job failed"; a longer one is cut to 2048
-// characters on a character boundary, never in the middle of a UTF-8 sequence.
+// An empty (or blank) message becomes "Job failed"; a longer one is cut to at
+// most MaxFailureMessageLength bytes, never in the middle of a UTF-8 sequence.
 func CoerceFailureMessage(msg string) string {
 	if strings.TrimSpace(msg) == "" {
 		return DefaultFailureMessage
 	}
 	if len(msg) <= MaxFailureMessageLength {
-		// Fewer bytes than the limit means fewer characters too.
 		return msg
 	}
-	count := 0
-	for i := range msg {
-		if count == MaxFailureMessageLength {
-			return msg[:i]
-		}
-		count++
+	cut := MaxFailureMessageLength
+	// A character has at most three bytes after its first one.
+	for i := 0; i < utf8.UTFMax-1 && !utf8.RuneStart(msg[cut]); i++ {
+		cut--
 	}
-	return msg
+	return msg[:cut]
 }
 
 // Fail marks a job as failed.
@@ -660,8 +658,7 @@ func (r *JobsResource) Fail(ctx context.Context, id string, req *FailJobRequest)
 // FailWithResponse marks a job as failed and returns the backend's retry
 // disposition when available.
 //
-// The error text is passed through CoerceFailureMessage so the API cannot reject
-// it, and the call is retried on transient failures like Complete.
+// The error text is passed through CoerceFailureMessage, and the call is retried on transient failures like Complete.
 func (r *JobsResource) FailWithResponse(ctx context.Context, id string, req *FailJobRequest) (*FailJobResponse, error) {
 	body := FailJobRequest{}
 	if req != nil {
@@ -678,6 +675,29 @@ func (r *JobsResource) FailWithResponse(ctx context.Context, id string, req *Fai
 		return nil, err
 	}
 	return &result, nil
+}
+
+// ReleaseJobRequest is the request to give a claimed job back.
+type ReleaseJobRequest struct {
+	WorkerID string `json:"worker_id"`
+	// LeaseID is the lease fencing token from the claimed job
+	// (ClaimedJob.LeaseID). It is required.
+	LeaseID *string `json:"lease_id,omitempty"`
+}
+
+// Release gives a claimed job back without running it: it can be claimed again
+// at once, and no retry is counted. It is for a worker that stops before it has
+// begun a job (API 0.1.134 or later; an older server answers 404).
+//
+// The server answers 409 when the lease is lost, and also to a second release of
+// the same claim. The call is retried on transient failures (see Base.PostAck),
+// so it can end with that 409 although an earlier try released the job.
+func (r *JobsResource) Release(ctx context.Context, id string, req *ReleaseJobRequest) error {
+	path, err := jobPath("/api/v1/jobs/%s/release", id)
+	if err != nil {
+		return err
+	}
+	return r.base.PostAck(ctx, path, req, nil)
 }
 
 // HeartbeatRequest is the request for a job heartbeat.

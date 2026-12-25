@@ -75,10 +75,8 @@ func main() {
 		fmt.Printf("  Processing: %d\n", stats.Processing)
 	}
 
-	// Register a worker. Worker ids are one namespace shared by every Spooled
-	// customer, so a fixed id such as "worker-1" can already belong to someone
-	// else (AlreadyExists: "This worker_id cannot be used"). Leaving WorkerID
-	// empty lets the server generate a unique one.
+	// Register a worker. Leaving WorkerID empty lets the server generate a unique
+	// id.
 	hostname, _ := os.Hostname()
 	if hostname == "" {
 		hostname = "grpc-example"

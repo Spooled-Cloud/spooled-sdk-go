@@ -60,10 +60,9 @@ func main() {
 	}
 	fmt.Printf("✓ Created 5 test jobs in queue: %s\n\n", queueName)
 
-	// Worker ids are one namespace shared by every Spooled customer, so a fixed
-	// id ("worker-1") or a bare hostname can already belong to someone else and
-	// is rejected with 409 "This worker_id cannot be used". With WORKER_ID unset
-	// the id stays empty and the server generates a unique one. To keep one id
+	// Worker ids belong to your organization, and processes that run at the same
+	// time need different ones. With WORKER_ID unset the id stays empty and the
+	// server generates a unique one. To keep one id
 	// across restarts (so a restart reuses its worker row instead of leaving the
 	// old one against the plan's worker cap for a couple of minutes), set
 	// WORKER_ID to an id only you use, such as "<app>-<hostname>-<random suffix>"
